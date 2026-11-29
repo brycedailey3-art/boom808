@@ -1,7 +1,7 @@
-// Boom808 v1 — barebones 808 drum machine instrument.
+// Boom808 v2 — barebones 808 drum machine instrument.
 // 8 channels, 16-step sequencer, all sounds synthesized (no samples).
-// Channels: Kick, Snare, Clap, Closed Hat, Open Hat, Tom, Rim, Crash.
-// MIDI notes C1..G1 (36..43) trigger the 8 sounds.
+// Per channel: volume + tilt EQ. Pattern button cycles 3 presets per channel.
+// All patterns start blank. MIDI notes C1..G1 (36..43) trigger the 8 sounds.
 
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_audio_utils/juce_audio_utils.h>
@@ -12,6 +12,32 @@ static constexpr int kNumChannels = 8;
 static constexpr int kNumSteps = 16;
 static const char* kChannelNames[kNumChannels] =
     { "Kick", "Snare", "Clap", "Hat C", "Hat O", "Tom", "Rim", "Crash" };
+
+// Pattern presets: index 0 = blank, 1..3 = the 3 most common patterns.
+// Each row is 16 steps, "1" = hit.
+static const char* kPresetPatterns[kNumChannels][4] =
+{
+    { "0000000000000000", "1000100010001000", "1000000000100000", "1000000100100000" }, // Kick
+    { "0000000000000000", "0000000010000000", "0001000000010000", "0001000000010001" }, // Snare
+    { "0000000000000000", "0001000000010000", "0000000010000000", "0010001000100010" }, // Clap
+    { "0000000000000000", "1010101010101010", "1111111111111111", "0010001000100010" }, // Hat C
+    { "0000000000000000", "0000000000000010", "0001000000010000", "0010000010000000" }, // Hat O
+    { "0000000000000000", "0000000000000011", "0000000000001111", "1000000010000000" }, // Tom
+    { "0000000000000000", "0001000000010000", "1000100010001000", "0010001000100010" }, // Rim
+    { "0000000000000000", "1000000000000000", "1000000010000000", "1000100010001000" }, // Crash
+};
+
+static const char* kPresetNames[kNumChannels][3] =
+{
+    { "Four", "Trap", "Boom bap" },        // Kick
+    { "Halftime", "Backbeat", "Trap" },    // Snare
+    { "Backbeat", "Halftime", "Offbeat" }, // Clap
+    { "8ths", "16ths", "Offbeat" },       // Hat C
+    { "Last 16th", "Backbeat", "Offbeat" },// Hat O
+    { "Pickup", "Fill", "Steady" },       // Tom
+    { "Backbeat", "Four", "Offbeat" },     // Rim
+    { "Downbeat", "Half", "Four" },       // Crash
+};
 
 static inline float onePoleLP (float x, float& state, float coef)
 {
@@ -63,17 +89,12 @@ public:
         {
             volParam[ch] = apvts.getRawParameterValue ("vol" + juce::String (ch));
             muteParam[ch] = apvts.getRawParameterValue ("mute" + juce::String (ch));
+            eqParam[ch] = apvts.getRawParameterValue ("eq" + juce::String (ch));
         }
-
-        // Starter groove so it makes sound on first play.
-        setStep (0, 0, true);  setStep (0, 10, true);   // kick
-        setStep (1, 4, true);  setStep (1, 12, true);   // snare
-        for (int s = 0; s < 16; s += 2) setStep (3, s, true); // closed hats
-        setStep (4, 14, true);                           // open hat
-        setStep (7, 0, true);                            // crash
+        // All patterns start blank; the pattern button fills one in.
     }
 
-    void prepareToPlay (double sampleRate, int) override
+    void prepareToPlay (double sampleRate, int samplesPerBlock) override
     {
         sampleRateHz = sampleRate;
 
@@ -87,6 +108,17 @@ public:
         hpHat   = hp (7800.0, sampleRate);
         hpRim   = hp (2500.0, sampleRate);
         hpCrash = hp (5200.0, sampleRate);
+
+        juce::dsp::ProcessSpec spec { sampleRate, (juce::uint32) samplesPerBlock, 1 };
+        for (int ch = 0; ch < kNumChannels; ++ch)
+        {
+            eqLow[ch].prepare (spec);
+            eqHigh[ch].prepare (spec);
+            eqLow[ch].reset();
+            eqHigh[ch].reset();
+            eqSmooth[ch] = 0.0f;
+            updateEqCoefficients (ch, 0.0f);
+        }
 
         samplesToNextStep = 0.0;
         currentStep = 0;
@@ -105,7 +137,7 @@ public:
     bool hasEditor() const override { return true; }
     juce::AudioProcessorEditor* createEditor() override;
 
-    const juce::String getName() const override { return "Boom808 v1"; }
+    const juce::String getName() const override { return "Boom808 v2"; }
     bool acceptsMidi() const override { return true; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
@@ -133,7 +165,27 @@ public:
                 pattern[ch][s] = false;
     }
 
+    void cyclePattern (int ch)
+    {
+        if (ch < 0 || ch >= kNumChannels) return;
+        presetIndex[ch] = (presetIndex[ch] + 1) % 4;
+        applyPreset (ch);
+    }
+
+    void applyPreset (int ch)
+    {
+        const char* p = kPresetPatterns[ch][presetIndex[ch]];
+        for (int s = 0; s < kNumSteps; ++s)
+            pattern[ch][s] = (p[s] == '1');
+    }
+
+    const char* getPresetName (int ch) const
+    {
+        return presetIndex[ch] == 0 ? "PATTERN" : kPresetNames[ch][presetIndex[ch] - 1];
+    }
+
     bool pattern[kNumChannels][kNumSteps] = {};
+    int presetIndex[kNumChannels] = {};
     juce::AudioProcessorValueTreeState apvts;
 
 private:
@@ -159,6 +211,10 @@ private:
             layout.add (std::make_unique<juce::AudioParameterBool> (
                 juce::ParameterID { "mute" + juce::String (ch), 1 },
                 juce::String (kChannelNames[ch]) + " Mute", false));
+            layout.add (std::make_unique<juce::AudioParameterFloat> (
+                juce::ParameterID { "eq" + juce::String (ch), 1 },
+                juce::String (kChannelNames[ch]) + " EQ",
+                juce::NormalisableRange<float> (-1.0f, 1.0f, 0.01f), 0.0f));
         }
 
         return layout;
@@ -184,6 +240,20 @@ private:
     std::atomic<float>* playingParam = nullptr;
     std::atomic<float>* volParam[kNumChannels] = {};
     std::atomic<float>* muteParam[kNumChannels] = {};
+    std::atomic<float>* eqParam[kNumChannels] = {};
+
+    // Per-channel tilt EQ: low shelf 200 Hz + high shelf 6 kHz.
+    juce::dsp::IIR::Filter<float> eqLow[kNumChannels], eqHigh[kNumChannels];
+    float eqSmooth[kNumChannels] = {};
+
+    void updateEqCoefficients (int ch, float tilt)
+    {
+        float g = std::pow (10.0f, tilt * 12.0f / 20.0f);
+        *eqLow[ch].coefficients = *juce::dsp::IIR::Coefficients<float>::makeLowShelf (
+            sampleRateHz, 200.0, 0.7071, 1.0f / g);
+        *eqHigh[ch].coefficients = *juce::dsp::IIR::Coefficients<float>::makeHighShelf (
+            sampleRateHz, 6000.0, 0.7071, g);
+    }
 
     DrumVoice voices[kNumChannels];
     double sampleRateHz = 44100.0;
@@ -326,6 +396,16 @@ void Boom808Processor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
     }
     wasPlaying = playing;
 
+    for (int ch = 0; ch < kNumChannels; ++ch)
+    {
+        float target = eqParam[ch]->load();
+        if (std::abs (target - eqSmooth[ch]) > 0.001f)
+        {
+            eqSmooth[ch] += (target - eqSmooth[ch]) * 0.1f;
+            updateEqCoefficients (ch, eqSmooth[ch]);
+        }
+    }
+
     auto* outL = buffer.getWritePointer (0);
     auto* outR = buffer.getNumChannels() > 1 ? buffer.getWritePointer (1) : nullptr;
 
@@ -345,8 +425,13 @@ void Boom808Processor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
 
         float out = 0.0f;
         for (int ch = 0; ch < kNumChannels; ++ch)
-            if (voices[ch].active)
-                out += renderVoice (ch, voices[ch]) * volParam[ch]->load();
+        {
+            if (! voices[ch].active) continue;
+            float v = renderVoice (ch, voices[ch]);
+            v = eqLow[ch].processSample (v);
+            v = eqHigh[ch].processSample (v);
+            out += v * volParam[ch]->load();
+        }
 
         out = std::tanh (out * master * 0.9f);
         outL[s] = out;
@@ -380,7 +465,7 @@ public:
     Boom808Editor (Boom808Processor& p)
         : AudioProcessorEditor (p), processor (p)
     {
-        setSize (980, 440);
+        setSize (1080, 440);
 
         title.setText ("BOOM808  —  barebones 808 drum machine", juce::dontSendNotification);
         title.setFont (juce::Font (22.0f, juce::Font::bold));
@@ -411,10 +496,21 @@ public:
         clearButton.onClick = [this] { processor.clearPattern(); refreshSteps(); };
         addAndMakeVisible (clearButton);
 
+        volHeader.setText ("VOL", juce::dontSendNotification);
+        volHeader.setFont (juce::Font (11.0f));
+        addAndMakeVisible (volHeader);
+        eqHeader.setText ("EQ", juce::dontSendNotification);
+        eqHeader.setFont (juce::Font (11.0f));
+        addAndMakeVisible (eqHeader);
+
         for (int ch = 0; ch < kNumChannels; ++ch)
         {
             labels[ch].setText (kChannelNames[ch], juce::dontSendNotification);
             addAndMakeVisible (labels[ch]);
+
+            patternButtons[ch].setButtonText (processor.getPresetName (ch));
+            patternButtons[ch].onClick = [this, ch] { processor.cyclePattern (ch); refreshSteps(); };
+            addAndMakeVisible (patternButtons[ch]);
 
             for (int s = 0; s < kNumSteps; ++s)
             {
@@ -424,7 +520,9 @@ public:
                 b->onClick = [this, ch, s]
                 {
                     processor.setStep (ch, s, stepButtons[ch][s]->getToggleState());
+                    processor.presetIndex[ch] = 0;
                     updateStepColour (ch, s);
+                    updatePatternButton (ch);
                 };
                 addAndMakeVisible (b.get());
                 stepButtons[ch][s] = std::move (b);
@@ -442,6 +540,13 @@ public:
             addAndMakeVisible (volSliders[ch]);
             volAttachments[ch] = std::make_unique<SliderAttachment> (
                 processor.apvts, "vol" + juce::String (ch), volSliders[ch]);
+
+            eqSliders[ch].setSliderStyle (juce::Slider::LinearHorizontal);
+            eqSliders[ch].setRange (-1.0, 1.0, 0.01);
+            eqSliders[ch].setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
+            addAndMakeVisible (eqSliders[ch]);
+            eqAttachments[ch] = std::make_unique<SliderAttachment> (
+                processor.apvts, "eq" + juce::String (ch), eqSliders[ch]);
         }
 
         refreshSteps();
@@ -455,28 +560,40 @@ public:
         bpmSlider.setBounds (150, 44, 170, 30);
         masterLabel.setBounds (330, 44, 60, 30);
         masterSlider.setBounds (390, 44, 170, 30);
-        clearButton.setBounds (880, 44, 90, 30);
+        clearButton.setBounds (980, 44, 90, 30);
+        volHeader.setBounds (870, 72, 80, 16);
+        eqHeader.setBounds (955, 72, 115, 16);
 
         for (int ch = 0; ch < kNumChannels; ++ch)
         {
             int y = 90 + ch * 42;
-            labels[ch].setBounds (10, y, 60, 40);
+            labels[ch].setBounds (10, y, 50, 40);
+            patternButtons[ch].setBounds (62, y, 88, 40);
             for (int s = 0; s < kNumSteps; ++s)
-                stepButtons[ch][s]->setBounds (75 + s * 47, y, 44, 40);
+                stepButtons[ch][s]->setBounds (155 + s * 42, y, 40, 40);
             muteButtons[ch].setBounds (835, y, 30, 40);
-            volSliders[ch].setBounds (870, y, 100, 40);
+            volSliders[ch].setBounds (870, y, 80, 40);
+            eqSliders[ch].setBounds (955, y, 115, 40);
         }
     }
 
     void refreshSteps()
     {
         for (int ch = 0; ch < kNumChannels; ++ch)
+        {
             for (int s = 0; s < kNumSteps; ++s)
             {
                 stepButtons[ch][s]->setToggleState (processor.pattern[ch][s],
                                                     juce::dontSendNotification);
                 updateStepColour (ch, s);
             }
+            updatePatternButton (ch);
+        }
+    }
+
+    void updatePatternButton (int ch)
+    {
+        patternButtons[ch].setButtonText (processor.getPresetName (ch));
     }
 
     void updateStepColour (int ch, int s)
@@ -492,17 +609,18 @@ public:
 
 private:
     Boom808Processor& processor;
-    juce::Label title, bpmLabel, masterLabel;
+    juce::Label title, bpmLabel, masterLabel, volHeader, eqHeader;
     juce::TextButton playButton, clearButton;
     juce::Slider bpmSlider, masterSlider;
     std::array<juce::Label, kNumChannels> labels;
+    std::array<juce::TextButton, kNumChannels> patternButtons;
     std::array<std::array<std::unique_ptr<juce::TextButton>, kNumSteps>, kNumChannels> stepButtons;
     std::array<juce::TextButton, kNumChannels> muteButtons;
-    std::array<juce::Slider, kNumChannels> volSliders;
+    std::array<juce::Slider, kNumChannels> volSliders, eqSliders;
     std::unique_ptr<ButtonAttachment> playAttachment;
     std::unique_ptr<SliderAttachment> bpmAttachment, masterAttachment;
     std::array<std::unique_ptr<ButtonAttachment>, kNumChannels> muteAttachments;
-    std::array<std::unique_ptr<SliderAttachment>, kNumChannels> volAttachments;
+    std::array<std::unique_ptr<SliderAttachment>, kNumChannels> volAttachments, eqAttachments;
 };
 
 juce::AudioProcessorEditor* Boom808Processor::createEditor()
