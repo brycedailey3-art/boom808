@@ -1,12 +1,18 @@
-// Boom808 v2 — barebones 808 drum machine instrument.
-// 8 channels, 16-step sequencer, all sounds synthesized (no samples).
+// Boom808 v3 — barebones 808 drum machine instrument.
+// 8 channels, 16-step sequencer, one fixed embedded 808 kit (real TR-808
+// samples, Michael Fischer set, free). No sample switching in v3.
 // Per channel: volume + tilt EQ. Pattern button cycles 3 presets per channel.
 // All patterns start blank. MIDI notes C1..G1 (36..43) trigger the 8 sounds.
+// "MIDI DRAG" button drags the current pattern out as a .mid file.
 
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_audio_utils/juce_audio_utils.h>
+#include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_dsp/juce_dsp.h>
 #include <cmath>
+#include <functional>
+
+#include "Boom808Samples.h"
 
 static constexpr int kNumChannels = 8;
 static constexpr int kNumSteps = 16;
@@ -57,6 +63,7 @@ struct DrumVoice
 {
     bool active = false;
     double t = 0.0;      // seconds since trigger
+    double samplePos = 0.0; // position in the embedded sample
     double phase = 0.0;  // oscillator phase
     float velocity = 1.0f;
     uint32_t rng = 0x9E3779B9u;
@@ -97,6 +104,7 @@ public:
     void prepareToPlay (double sampleRate, int samplesPerBlock) override
     {
         sampleRateHz = sampleRate;
+        loadSamples();
 
         auto lp = [] (double fc, double sr)
             { return (float) (1.0 - std::exp (-2.0 * juce::MathConstants<double>::pi * fc / sr)); };
@@ -137,7 +145,7 @@ public:
     bool hasEditor() const override { return true; }
     juce::AudioProcessorEditor* createEditor() override;
 
-    const juce::String getName() const override { return "Boom808 v2"; }
+    const juce::String getName() const override { return "Boom808 v3"; }
     bool acceptsMidi() const override { return true; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
@@ -184,6 +192,59 @@ public:
         return presetIndex[ch] == 0 ? "PATTERN" : kPresetNames[ch][presetIndex[ch] - 1];
     }
 
+    double getBpmValue() const
+    {
+        return bpmParam != nullptr ? (double) bpmParam->load() : 140.0;
+    }
+
+    bool isChannelMuted (int ch) const
+    {
+        return ch >= 0 && ch < kNumChannels
+            && muteParam[ch] != nullptr && muteParam[ch]->load() > 0.5f;
+    }
+
+    // Build a 1-bar MIDI file from the live pattern. 16 steps = 16th notes,
+    // notes 36..43 (C1..G1), velocity 100, ~90% step length. Muted channels
+    // are left out. Tempo comes from the BPM parameter.
+    juce::MidiFile buildPatternMidiFile() const
+    {
+        juce::MidiMessageSequence seq;
+        double bpm = getBpmValue();
+        if (bpm <= 0.0) bpm = 140.0;
+        seq.addEvent (juce::MidiMessage::tempoMetaEvent ((int) (60000000.0 / bpm)), 0.0);
+
+        const int ticksPerQuarter = 960;
+        const int ticksPerStep = ticksPerQuarter / 4;
+        const int noteLength = (int) (ticksPerStep * 0.9);
+
+        for (int ch = 0; ch < kNumChannels; ++ch)
+        {
+            if (isChannelMuted (ch)) continue;
+            for (int s = 0; s < kNumSteps; ++s)
+            {
+                if (! pattern[ch][s]) continue;
+                double on = (double) (s * ticksPerStep);
+                seq.addEvent (juce::MidiMessage::noteOn (1, 36 + ch, (juce::uint8) 100), on);
+                seq.addEvent (juce::MidiMessage::noteOff (1, 36 + ch), on + noteLength);
+            }
+        }
+        seq.updateMatchedPairs();
+
+        juce::MidiFile file;
+        file.setTicksPerQuarterNote (ticksPerQuarter);
+        file.addTrack (seq);
+        return file;
+    }
+
+    juce::File writePatternMidiFile() const
+    {
+        auto f = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                     .getChildFile ("boom808-pattern.mid");
+        if (auto stream = f.createOutputStream())
+            buildPatternMidiFile().writeTo (*stream);
+        return f;
+    }
+
     bool pattern[kNumChannels][kNumSteps] = {};
     int presetIndex[kNumChannels] = {};
     juce::AudioProcessorValueTreeState apvts;
@@ -226,6 +287,7 @@ private:
         auto& v = voices[ch];
         v.active = true;
         v.t = 0.0;
+        v.samplePos = 0.0;
         v.phase = 0.0;
         v.velocity = velocity;
         v.lpState = 0.0f;
@@ -234,6 +296,8 @@ private:
     }
 
     float renderVoice (int ch, DrumVoice& v);
+    float renderSample (int ch, DrumVoice& v);
+    void loadSamples();
 
     std::atomic<float>* bpmParam = nullptr;
     std::atomic<float>* masterParam = nullptr;
@@ -256,6 +320,11 @@ private:
     }
 
     DrumVoice voices[kNumChannels];
+    // Embedded 808 kit (one fixed WAV per channel, BinaryData). Empty buffer
+    // = sample missing -> renderVoice falls back to synthesis.
+    std::array<juce::AudioBuffer<float>, kNumChannels> sampleBuffers;
+    std::array<double, kNumChannels> sampleRates = {};
+    bool samplesLoaded = false;
     double sampleRateHz = 44100.0;
     double samplesToNextStep = 0.0;
     int currentStep = 0;
@@ -271,6 +340,10 @@ private:
 // ---- Sound synthesis: one sample of one voice. ----
 float Boom808Processor::renderVoice (int ch, DrumVoice& v)
 {
+    // Real sample first; synthesis is only the fallback if a sample is missing.
+    if (sampleBuffers[ch].getNumSamples() > 0)
+        return renderSample (ch, v);
+
     const double dt = 1.0 / sampleRateHz;
     const double twoPi = juce::MathConstants<double>::twoPi;
     v.t += dt;
@@ -357,6 +430,69 @@ float Boom808Processor::renderVoice (int ch, DrumVoice& v)
     }
 
     return out * v.velocity;
+}
+
+// Play one embedded sample with linear interpolation (samples are 44.1 kHz,
+// the host rate may differ). Mono files, so channels are averaged if needed.
+float Boom808Processor::renderSample (int ch, DrumVoice& v)
+{
+    auto& buf = sampleBuffers[ch];
+    const int numSamples = buf.getNumSamples();
+    if (numSamples <= 0)
+    {
+        v.active = false;
+        return 0.0f;
+    }
+
+    const double inc = (sampleRates[ch] > 0.0 ? sampleRates[ch] : 44100.0) / sampleRateHz;
+    const int pos = (int) v.samplePos;
+    const float frac = (float) (v.samplePos - pos);
+
+    auto sampleAt = [&buf] (int p)
+    {
+        if (p < 0 || p >= buf.getNumSamples()) return 0.0f;
+        float s = 0.0f;
+        for (int c = 0; c < buf.getNumChannels(); ++c)
+            s += buf.getSample (c, p);
+        return s / (float) juce::jmax (1, buf.getNumChannels());
+    };
+
+    float out = sampleAt (pos) + frac * (sampleAt (pos + 1) - sampleAt (pos));
+    v.samplePos += inc;
+    if (v.samplePos >= numSamples)
+        v.active = false;
+    return out * v.velocity;
+}
+
+void Boom808Processor::loadSamples()
+{
+    if (samplesLoaded) return;
+    samplesLoaded = true;
+
+    // One fixed kit, embedded via BinaryData. No switching in v3.
+    static const struct { const void* data; int size; } defs[kNumChannels] =
+    {
+        { Boom808Samples::kick_wav,       Boom808Samples::kick_wavSize },
+        { Boom808Samples::snare_wav,      Boom808Samples::snare_wavSize },
+        { Boom808Samples::clap_wav,       Boom808Samples::clap_wavSize },
+        { Boom808Samples::hat_closed_wav, Boom808Samples::hat_closed_wavSize },
+        { Boom808Samples::hat_open_wav,   Boom808Samples::hat_open_wavSize },
+        { Boom808Samples::tom_wav,        Boom808Samples::tom_wavSize },
+        { Boom808Samples::rim_wav,        Boom808Samples::rim_wavSize },
+        { Boom808Samples::crash_wav,      Boom808Samples::crash_wavSize },
+    };
+
+    juce::WavAudioFormat wavFormat;
+    for (int ch = 0; ch < kNumChannels; ++ch)
+    {
+        if (defs[ch].data == nullptr || defs[ch].size <= 0) continue;
+        std::unique_ptr<juce::AudioFormatReader> reader (wavFormat.createReaderFor (
+            new juce::MemoryInputStream (defs[ch].data, (size_t) defs[ch].size, false), true));
+        if (reader == nullptr) continue;
+        sampleBuffers[ch].setSize ((int) reader->numChannels, (int) reader->lengthInSamples);
+        reader->read (&sampleBuffers[ch], 0, (int) reader->lengthInSamples, 0, true, true);
+        sampleRates[ch] = reader->sampleRate;
+    }
 }
 
 // ---- Audio + sequencer. ----
@@ -455,6 +591,34 @@ void Boom808Processor::getStateInformation (juce::MemoryBlock& destData)
     copyXmlToBinary (*xml, destData);
 }
 
+// Button that starts an external file drag of the current pattern as MIDI.
+// A plain TextButton gets no drag behaviour, so this subclass fires once
+// per mouse-drag and hands the .mid file to the OS drag-and-drop.
+class MidiDragButton : public juce::TextButton
+{
+public:
+    std::function<void()> onDragStart;
+
+    void mouseDrag (const juce::MouseEvent& e) override
+    {
+        if (! dragStarted && onDragStart != nullptr)
+        {
+            dragStarted = true;
+            onDragStart();
+        }
+        TextButton::mouseDrag (e);
+    }
+
+    void mouseUp (const juce::MouseEvent& e) override
+    {
+        dragStarted = false;
+        TextButton::mouseUp (e);
+    }
+
+private:
+    bool dragStarted = false;
+};
+
 // ---- Barebones editor: 8 x 16 step grid, mute + volume per row. ----
 class Boom808Editor : public juce::AudioProcessorEditor
 {
@@ -465,27 +629,22 @@ public:
     Boom808Editor (Boom808Processor& p)
         : AudioProcessorEditor (p), processor (p)
     {
-        setSize (1080, 440);
-
-        title.setText ("BOOM808  —  barebones 808 drum machine", juce::dontSendNotification);
-        title.setFont (juce::Font (22.0f, juce::Font::bold));
-        addAndMakeVisible (title);
+        // NOTE: setSize() is called at the END of this constructor, not here.
+        // setSize triggers resized() at once, and resized() touches the step
+        // buttons — which do not exist until the loop below creates them.
+        // Calling it first crashed the editor on open (no UI in Studio One).
 
         playButton.setButtonText ("PLAY");
         playButton.setClickingTogglesState (true);
         addAndMakeVisible (playButton);
         playAttachment = std::make_unique<ButtonAttachment> (processor.apvts, "playing", playButton);
 
-        bpmLabel.setText ("BPM", juce::dontSendNotification);
-        addAndMakeVisible (bpmLabel);
         bpmSlider.setSliderStyle (juce::Slider::LinearHorizontal);
         bpmSlider.setRange (60.0, 200.0, 1.0);
         bpmSlider.setTextBoxStyle (juce::Slider::TextBoxRight, false, 50, 20);
         addAndMakeVisible (bpmSlider);
         bpmAttachment = std::make_unique<SliderAttachment> (processor.apvts, "bpm", bpmSlider);
 
-        masterLabel.setText ("MASTER", juce::dontSendNotification);
-        addAndMakeVisible (masterLabel);
         masterSlider.setSliderStyle (juce::Slider::LinearHorizontal);
         masterSlider.setRange (0.0, 1.0, 0.01);
         masterSlider.setTextBoxStyle (juce::Slider::TextBoxRight, false, 50, 20);
@@ -495,6 +654,11 @@ public:
         clearButton.setButtonText ("CLEAR");
         clearButton.onClick = [this] { processor.clearPattern(); refreshSteps(); };
         addAndMakeVisible (clearButton);
+
+        midiDragButton.setButtonText ("MIDI DRAG");
+        midiDragButton.setTooltip ("Drag onto a Studio One track to drop the pattern as MIDI");
+        midiDragButton.onDragStart = [this] { startMidiDrag(); };
+        addAndMakeVisible (midiDragButton);
 
         volHeader.setText ("VOL", juce::dontSendNotification);
         volHeader.setFont (juce::Font (11.0f));
@@ -550,16 +714,24 @@ public:
         }
 
         refreshSteps();
+        setSize (1080, 440);
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        // The editor must paint its own background: without this the plugin
+        // window can show up blank in some hosts.
+        g.fillAll (juce::Colour (0xFF1B1B1B));
+        g.setColour (juce::Colour (0xFFFF7A1A));
+        g.fillRect (0, 0, getWidth(), 3);
     }
 
     void resized() override
     {
-        title.setBounds (10, 8, 500, 28);
         playButton.setBounds (10, 44, 90, 30);
-        bpmLabel.setBounds (110, 44, 40, 30);
         bpmSlider.setBounds (150, 44, 170, 30);
-        masterLabel.setBounds (330, 44, 60, 30);
         masterSlider.setBounds (390, 44, 170, 30);
+        midiDragButton.setBounds (860, 44, 110, 30);
         clearButton.setBounds (980, 44, 90, 30);
         volHeader.setBounds (870, 72, 80, 16);
         eqHeader.setBounds (955, 72, 115, 16);
@@ -570,7 +742,8 @@ public:
             labels[ch].setBounds (10, y, 50, 40);
             patternButtons[ch].setBounds (62, y, 88, 40);
             for (int s = 0; s < kNumSteps; ++s)
-                stepButtons[ch][s]->setBounds (155 + s * 42, y, 40, 40);
+                if (stepButtons[ch][s] != nullptr)
+                    stepButtons[ch][s]->setBounds (155 + s * 42, y, 40, 40);
             muteButtons[ch].setBounds (835, y, 30, 40);
             volSliders[ch].setBounds (870, y, 80, 40);
             eqSliders[ch].setBounds (955, y, 115, 40);
@@ -596,6 +769,16 @@ public:
         patternButtons[ch].setButtonText (processor.getPresetName (ch));
     }
 
+    // Write the live pattern to a temp .mid file and hand it to the OS drag,
+    // so Studio One accepts the drop onto an instrument track.
+    void startMidiDrag()
+    {
+        auto file = processor.writePatternMidiFile();
+        if (file.existsAsFile())
+            juce::DragAndDropContainer::performExternalDragDropOfFiles (
+                { file.getFullPathName() }, false, this);
+    }
+
     void updateStepColour (int ch, int s)
     {
         auto* b = stepButtons[ch][s].get();
@@ -609,8 +792,9 @@ public:
 
 private:
     Boom808Processor& processor;
-    juce::Label title, bpmLabel, masterLabel, volHeader, eqHeader;
+    juce::Label volHeader, eqHeader;
     juce::TextButton playButton, clearButton;
+    MidiDragButton midiDragButton;
     juce::Slider bpmSlider, masterSlider;
     std::array<juce::Label, kNumChannels> labels;
     std::array<juce::TextButton, kNumChannels> patternButtons;
