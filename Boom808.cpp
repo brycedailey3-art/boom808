@@ -1,8 +1,11 @@
-// Boom808 v3 — barebones 808 drum machine instrument.
+// Boom808 v4 — barebones 808 drum machine instrument.
 // 8 channels, 16-step sequencer, one fixed embedded 808 kit (real TR-808
-// samples, Michael Fischer set, free). No sample switching in v3.
-// Per channel: volume + tilt EQ. Pattern button cycles 3 presets per channel.
-// All patterns start blank. MIDI notes C1..G1 (36..43) trigger the 8 sounds.
+// samples, Michael Fischer set, free). No sample switching in v4.
+// Per channel: volume + tilt EQ. PATTERN button: hover shows the preset
+// list, mouse wheel steps through the presets — clicking never changes
+// the pattern. FREEZE locks all sequencer steps + CLEAR + pattern
+// changes, so a good pattern survives accidents. All patterns start
+// blank. MIDI notes C1..G1 (36..43) trigger the 8 sounds.
 // "MIDI DRAG" button drags the current pattern out as a .mid file.
 
 #include <juce_audio_processors/juce_audio_processors.h>
@@ -173,10 +176,12 @@ public:
                 pattern[ch][s] = false;
     }
 
-    void cyclePattern (int ch)
+    // Wheel only: dir +1 = next preset, -1 = previous. Clicking never
+    // changes the pattern, and FREEZE blocks this from the editor side.
+    void stepPreset (int ch, int dir)
     {
         if (ch < 0 || ch >= kNumChannels) return;
-        presetIndex[ch] = (presetIndex[ch] + 1) % 4;
+        presetIndex[ch] = (presetIndex[ch] + dir + 4) % 4;
         applyPreset (ch);
     }
 
@@ -619,6 +624,96 @@ private:
     bool dragStarted = false;
 };
 
+// PATTERN button: clicking never changes the pattern. The mouse wheel
+// steps through the presets, and hovering shows the preset list.
+class PatternButton : public juce::TextButton
+{
+public:
+    std::function<void (int)> onWheel;      // +1 = next preset, -1 = previous
+    std::function<void()> onHoverEnter;
+    std::function<void()> onHoverExit;
+
+    void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails& wheel) override
+    {
+        if (onWheel != nullptr && wheel.deltaY != 0.0f)
+            onWheel (wheel.deltaY > 0.0f ? 1 : -1);
+    }
+
+    void mouseEnter (const juce::MouseEvent& e) override
+    {
+        TextButton::mouseEnter (e);
+        if (onHoverEnter != nullptr) onHoverEnter();
+    }
+
+    void mouseExit (const juce::MouseEvent& e) override
+    {
+        TextButton::mouseExit (e);
+        if (onHoverExit != nullptr) onHoverExit();
+    }
+};
+
+// Hover list: the 4 presets for one channel (Blank + 3 named).
+// Display only — the wheel changes the preset, the highlight follows.
+class PatternListPopup : public juce::Component
+{
+public:
+    std::function<void (int)> onWheel;
+    std::function<void()> onHoverExit;
+
+    PatternListPopup()
+    {
+        setAlwaysOnTop (true);
+        for (int i = 0; i < 4; ++i)
+        {
+            rows[i].setFont (juce::Font (12.0f));
+            addAndMakeVisible (rows[i]);
+        }
+    }
+
+    void showFor (int ch, int current)
+    {
+        for (int i = 0; i < 4; ++i)
+        {
+            juce::String name = (i == 0) ? "Blank" : juce::String (kPresetNames[ch][i - 1]);
+            rows[i].setText (name, juce::dontSendNotification);
+            rows[i].setColour (juce::Label::textColourId,
+                               i == current ? juce::Colours::white : juce::Colours::grey);
+            rows[i].setColour (juce::Label::backgroundColourId,
+                               i == current ? juce::Colour (0xFFFF7A1A)
+                                            : juce::Colours::transparentBlack);
+        }
+        setVisible (true);
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        g.fillAll (juce::Colour (0xFF2A2A2A));
+        g.setColour (juce::Colour (0xFF555555));
+        g.drawRect (getLocalBounds(), 1);
+    }
+
+    void resized() override
+    {
+        for (int i = 0; i < 4; ++i)
+            rows[i].setBounds (4, 4 + i * 20, getWidth() - 8, 20);
+    }
+
+    void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails& wheel) override
+    {
+        if (onWheel != nullptr && wheel.deltaY != 0.0f)
+            onWheel (wheel.deltaY > 0.0f ? 1 : -1);
+    }
+
+    void mouseExit (const juce::MouseEvent& e) override
+    {
+        Component::mouseExit (e);
+        if (onHoverExit != nullptr) onHoverExit();
+    }
+
+private:
+    std::array<juce::Label, 4> rows;
+};
+
 // ---- Barebones editor: 8 x 16 step grid, mute + volume per row. ----
 class Boom808Editor : public juce::AudioProcessorEditor
 {
@@ -655,6 +750,16 @@ public:
         clearButton.onClick = [this] { processor.clearPattern(); refreshSteps(); };
         addAndMakeVisible (clearButton);
 
+        freezeButton.setButtonText ("FREEZE");
+        freezeButton.setClickingTogglesState (true);
+        freezeButton.setTooltip ("Lock the pattern: steps, CLEAR and preset changes stop until you unfreeze");
+        freezeButton.onClick = [this] { setFrozen (freezeButton.getToggleState()); };
+        addAndMakeVisible (freezeButton);
+
+        addAndMakeVisible (patternPopup);
+        patternPopup.setVisible (false);
+        patternPopup.onHoverExit = [this] { hidePatternPopupSoon(); };
+
         midiDragButton.setButtonText ("MIDI DRAG");
         midiDragButton.setTooltip ("Drag onto a Studio One track to drop the pattern as MIDI");
         midiDragButton.onDragStart = [this] { startMidiDrag(); };
@@ -673,7 +778,14 @@ public:
             addAndMakeVisible (labels[ch]);
 
             patternButtons[ch].setButtonText (processor.getPresetName (ch));
-            patternButtons[ch].onClick = [this, ch] { processor.cyclePattern (ch); refreshSteps(); };
+            patternButtons[ch].onWheel = [this, ch] (int dir)
+            {
+                if (frozen) return;
+                processor.stepPreset (ch, dir);
+                refreshSteps();
+            };
+            patternButtons[ch].onHoverEnter = [this, ch] { showPatternPopup (ch); };
+            patternButtons[ch].onHoverExit = [this] { hidePatternPopupSoon(); };
             addAndMakeVisible (patternButtons[ch]);
 
             for (int s = 0; s < kNumSteps; ++s)
@@ -733,6 +845,7 @@ public:
         masterSlider.setBounds (390, 44, 170, 30);
         midiDragButton.setBounds (860, 44, 110, 30);
         clearButton.setBounds (980, 44, 90, 30);
+        freezeButton.setBounds (700, 44, 90, 30);
         volHeader.setBounds (870, 72, 80, 16);
         eqHeader.setBounds (955, 72, 115, 16);
 
@@ -767,6 +880,68 @@ public:
     void updatePatternButton (int ch)
     {
         patternButtons[ch].setButtonText (processor.getPresetName (ch));
+        if (patternPopup.isVisible() && popupChannel == ch)
+            patternPopup.showFor (ch, processor.presetIndex[ch]);
+    }
+
+    // FREEZE on: steps, CLEAR and preset changes stop. Play, BPM, master,
+    // mute, volume, EQ and MIDI DRAG keep working — they never change
+    // the pattern itself.
+    void setFrozen (bool f)
+    {
+        frozen = f;
+        freezeButton.setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xFFC0392B));
+        freezeButton.setColour (juce::TextButton::buttonColourId,
+                                f ? juce::Colour (0xFFC0392B) : juce::Colour (0xFF2A2A2A));
+        clearButton.setEnabled (! f);
+        for (int ch = 0; ch < kNumChannels; ++ch)
+            for (int s = 0; s < kNumSteps; ++s)
+                if (stepButtons[ch][s] != nullptr)
+                    stepButtons[ch][s]->setEnabled (! f);
+        if (f)
+        {
+            patternPopup.setVisible (false);
+            popupChannel = -1;
+        }
+    }
+
+    void showPatternPopup (int ch)
+    {
+        popupChannel = ch;
+        patternPopup.onWheel = [this, ch] (int dir)
+        {
+            if (frozen) return;
+            processor.stepPreset (ch, dir);
+            refreshSteps();
+        };
+        int bx = patternButtons[ch].getX();
+        int by = patternButtons[ch].getBottom() + 2;
+        if (by + 88 > getHeight())
+            by = patternButtons[ch].getY() - 88 - 2;
+        patternPopup.setBounds (bx, by, 120, 88);
+        patternPopup.showFor (ch, processor.presetIndex[ch]);
+    }
+
+    // Hide only once the mouse has left both the button and the list,
+    // so moving between them never flickers the list away.
+    void hidePatternPopupSoon()
+    {
+        juce::Component::SafePointer<Boom808Editor> safe (this);
+        juce::Timer::callAfterDelay (120, [safe]
+        {
+            if (safe == nullptr || ! safe->patternPopup.isVisible())
+                return;
+            int ch = safe->popupChannel;
+            if (ch < 0)
+                return;
+            bool overButton = safe->patternButtons[ch].isMouseOver (true);
+            bool overPopup = safe->patternPopup.isMouseOver (true);
+            if (! overButton && ! overPopup)
+            {
+                safe->patternPopup.setVisible (false);
+                safe->popupChannel = -1;
+            }
+        });
     }
 
     // Write the live pattern to a temp .mid file and hand it to the OS drag,
@@ -793,11 +968,14 @@ public:
 private:
     Boom808Processor& processor;
     juce::Label volHeader, eqHeader;
-    juce::TextButton playButton, clearButton;
+    juce::TextButton playButton, clearButton, freezeButton;
     MidiDragButton midiDragButton;
+    PatternListPopup patternPopup;
+    int popupChannel = -1;
+    bool frozen = false;
     juce::Slider bpmSlider, masterSlider;
     std::array<juce::Label, kNumChannels> labels;
-    std::array<juce::TextButton, kNumChannels> patternButtons;
+    std::array<PatternButton, kNumChannels> patternButtons;
     std::array<std::array<std::unique_ptr<juce::TextButton>, kNumSteps>, kNumChannels> stepButtons;
     std::array<juce::TextButton, kNumChannels> muteButtons;
     std::array<juce::Slider, kNumChannels> volSliders, eqSliders;
