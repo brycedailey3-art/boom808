@@ -1,12 +1,21 @@
-// Boom808 v4 — barebones 808 drum machine instrument.
+// Boom808 v5 — barebones 808 drum machine instrument.
 // 8 channels, 16-step sequencer, one fixed embedded 808 kit (real TR-808
-// samples, Michael Fischer set, free). No sample switching in v4.
+// samples, Michael Fischer set, free). No sample switching in v5.
 // Per channel: volume + tilt EQ. PATTERN button: hover shows the preset
 // list, mouse wheel steps through the presets — clicking never changes
 // the pattern. FREEZE locks all sequencer steps + CLEAR + pattern
 // changes, so a good pattern survives accidents. All patterns start
 // blank. MIDI notes C1..G1 (36..43) trigger the 8 sounds.
 // "MIDI DRAG" button drags the current pattern out as a .mid file.
+// v5 — GLOBAL SLOTS: 4 slots (A-D), each stores all 8 channels.
+// Live workflow: keep Boom808 live in Studio One and edit steps in the
+// plugin while the song plays; drag MIDI only at the end, once the
+// pattern is final. MIDI notes 24..27 (C1..D#1 in JUCE numbering)
+// select slots A..D, so a trigger note on the Studio One timeline
+// switches the whole kit pattern for a section. One edit to a slot
+// updates every section that uses that slot — no delete + re-drag.
+// FREEZE blocks UI slot changes, but MIDI slot triggers still switch,
+// so an arrangement keeps playing while edits stay protected.
 
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_audio_utils/juce_audio_utils.h>
@@ -19,6 +28,9 @@
 
 static constexpr int kNumChannels = 8;
 static constexpr int kNumSteps = 16;
+static constexpr int kNumSlots = 4;
+static constexpr int kSlotTriggerBase = 24; // MIDI 24..27 select slots A..D
+static const char* kSlotNames[kNumSlots] = { "A", "B", "C", "D" };
 static const char* kChannelNames[kNumChannels] =
     { "Kick", "Snare", "Clap", "Hat C", "Hat O", "Tom", "Rim", "Crash" };
 
@@ -148,7 +160,7 @@ public:
     bool hasEditor() const override { return true; }
     juce::AudioProcessorEditor* createEditor() override;
 
-    const juce::String getName() const override { return "Boom808 v3"; }
+    const juce::String getName() const override { return "Boom808 v5"; }
     bool acceptsMidi() const override { return true; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
@@ -184,6 +196,32 @@ public:
         presetIndex[ch] = (presetIndex[ch] + dir + 4) % 4;
         applyPreset (ch);
     }
+
+    // ---- Global slots (v5) ----
+    // Each slot stores the full kit pattern (all 8 channels). `pattern`
+    // is always the live view of the current slot. Switching saves the
+    // live pattern into the old slot, then loads the new slot.
+    void selectSlot (int s)
+    {
+        if (s < 0 || s >= kNumSlots || s == currentSlot) return;
+        for (int ch = 0; ch < kNumChannels; ++ch)
+            for (int st = 0; st < kNumSteps; ++st)
+                slotPatterns[currentSlot][ch][st] = pattern[ch][st];
+        currentSlot = s;
+        for (int ch = 0; ch < kNumChannels; ++ch)
+        {
+            for (int st = 0; st < kNumSteps; ++st)
+                pattern[ch][st] = slotPatterns[s][ch][st];
+            presetIndex[ch] = 0; // a slot pattern is custom, not a preset
+        }
+    }
+
+    void stepSlot (int dir)
+    {
+        selectSlot ((currentSlot + dir + kNumSlots) % kNumSlots);
+    }
+
+    int getCurrentSlot() const { return currentSlot; }
 
     void applyPreset (int ch)
     {
@@ -251,6 +289,8 @@ public:
     }
 
     bool pattern[kNumChannels][kNumSteps] = {};
+    bool slotPatterns[kNumSlots][kNumChannels][kNumSteps] = {};
+    int currentSlot = 0;
     int presetIndex[kNumChannels] = {};
     juce::AudioProcessorValueTreeState apvts;
 
@@ -512,7 +552,13 @@ void Boom808Processor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
         if (msg.isNoteOn())
         {
             int note = msg.getNoteNumber();
-            if (note >= 36 && note <= 43)
+            // v5: MIDI 24..27 select global slots A..D. These notes never
+            // trigger a drum sound, and they switch slots even when the
+            // editor is frozen, so a Studio One arrangement keeps working
+            // while step edits stay protected.
+            if (note >= kSlotTriggerBase && note < kSlotTriggerBase + kNumSlots)
+                selectSlot (note - kSlotTriggerBase);
+            else if (note >= 36 && note <= 43)
                 triggerVoice (note - 36, msg.getFloatVelocity());
         }
     }
@@ -593,6 +639,29 @@ void Boom808Processor::getStateInformation (juce::MemoryBlock& destData)
         pat->setAttribute ("ch" + juce::String (ch), row);
     }
     xml->addChildElement (pat);
+    // v5: all four global slots + the current slot.
+    auto* slots = new juce::XmlElement ("SLOTS");
+    slots->setAttribute ("current", currentSlot);
+    for (int sl = 0; sl < kNumSlots; ++sl)
+    {
+        for (int ch = 0; ch < kNumChannels; ++ch)
+        {
+            juce::String row;
+            for (int s = 0; s < kNumSteps; ++s)
+                row += slotPatterns[sl][ch][s] ? "1" : "0";
+            // The live slot is `pattern`, not `slotPatterns[currentSlot]`
+            // (that copy is only refreshed on a switch), so save the
+            // live pattern for the current slot.
+            if (sl == currentSlot)
+            {
+                row.clear();
+                for (int s = 0; s < kNumSteps; ++s)
+                    row += pattern[ch][s] ? "1" : "0";
+            }
+            slots->setAttribute ("s" + juce::String (sl) + "ch" + juce::String (ch), row);
+        }
+    }
+    xml->addChildElement (slots);
     copyXmlToBinary (*xml, destData);
 }
 
@@ -622,6 +691,21 @@ public:
 
 private:
     bool dragStarted = false;
+};
+
+// SLOT button: click selects that slot directly (deterministic —
+// the label is the slot, so there is no surprise cycle), and the
+// mouse wheel steps to the next / previous slot.
+class SlotButton : public juce::TextButton
+{
+public:
+    std::function<void (int)> onWheel; // +1 = next slot, -1 = previous
+
+    void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails& wheel) override
+    {
+        if (onWheel != nullptr && wheel.deltaY != 0.0f)
+            onWheel (wheel.deltaY > 0.0f ? 1 : -1);
+    }
 };
 
 // PATTERN button: clicking never changes the pattern. The mouse wheel
@@ -715,7 +799,8 @@ private:
 };
 
 // ---- Barebones editor: 8 x 16 step grid, mute + volume per row. ----
-class Boom808Editor : public juce::AudioProcessorEditor
+class Boom808Editor : public juce::AudioProcessorEditor,
+                      private juce::Timer
 {
 public:
     using ButtonAttachment = juce::AudioProcessorValueTreeState::ButtonAttachment;
@@ -755,6 +840,36 @@ public:
         freezeButton.setTooltip ("Lock the pattern: steps, CLEAR and preset changes stop until you unfreeze");
         freezeButton.onClick = [this] { setFrozen (freezeButton.getToggleState()); };
         addAndMakeVisible (freezeButton);
+
+        // v5 global slots: one slot stores the full kit. Click a slot to
+        // select it for editing, wheel steps through slots, MIDI 24..27
+        // select slots A..D from the Studio One timeline.
+        slotLabel.setText ("SLOT", juce::dontSendNotification);
+        slotLabel.setFont (juce::Font (11.0f).boldened());
+        addAndMakeVisible (slotLabel);
+        for (int sl = 0; sl < kNumSlots; ++sl)
+        {
+            slotButtons[sl].setButtonText (kSlotNames[sl]);
+            slotButtons[sl].setTooltip ("Slot: click to select, wheel to step, MIDI note "
+                                        + juce::String (kSlotTriggerBase + sl)
+                                        + " selects this slot from Studio One");
+            slotButtons[sl].onClick = [this, sl]
+            {
+                if (frozen) return;
+                processor.selectSlot (sl);
+                refreshSteps();
+            };
+            slotButtons[sl].onWheel = [this] (int dir)
+            {
+                if (frozen) return;
+                processor.stepSlot (dir);
+                refreshSteps();
+            };
+            addAndMakeVisible (slotButtons[sl]);
+        }
+        slotHint.setText ("MIDI 24-27 = A-D", juce::dontSendNotification);
+        slotHint.setFont (juce::Font (11.0f));
+        addAndMakeVisible (slotHint);
 
         addAndMakeVisible (patternPopup);
         patternPopup.setVisible (false);
@@ -826,6 +941,9 @@ public:
         }
 
         refreshSteps();
+        updateSlotButtons();
+        lastSeenSlot = processor.getCurrentSlot();
+        startTimer (100); // pick up slot switches from MIDI trigger notes
         setSize (1080, 440);
     }
 
@@ -840,6 +958,11 @@ public:
 
     void resized() override
     {
+        slotLabel.setBounds (10, 8, 40, 24);
+        for (int sl = 0; sl < kNumSlots; ++sl)
+            slotButtons[sl].setBounds (55 + sl * 36, 8, 32, 24);
+        slotHint.setBounds (205, 8, 120, 24);
+
         playButton.setBounds (10, 44, 90, 30);
         bpmSlider.setBounds (150, 44, 170, 30);
         masterSlider.setBounds (390, 44, 170, 30);
@@ -875,6 +998,28 @@ public:
             }
             updatePatternButton (ch);
         }
+        updateSlotButtons();
+    }
+
+    void updateSlotButtons()
+    {
+        int cur = processor.getCurrentSlot();
+        for (int sl = 0; sl < kNumSlots; ++sl)
+        {
+            slotButtons[sl].setColour (juce::TextButton::buttonColourId,
+                sl == cur ? juce::Colour (0xFFFF7A1A) : juce::Colour (0xFF2A2A2A));
+            slotButtons[sl].setColour (juce::TextButton::textColourOffId,
+                sl == cur ? juce::Colours::white : juce::Colours::grey);
+        }
+        lastSeenSlot = cur;
+    }
+
+    // MIDI trigger notes switch slots on the audio thread, where the
+    // editor cannot be told directly — poll the current slot instead.
+    void timerCallback() override
+    {
+        if (processor.getCurrentSlot() != lastSeenSlot)
+            refreshSteps();
     }
 
     void updatePatternButton (int ch)
@@ -894,6 +1039,8 @@ public:
         freezeButton.setColour (juce::TextButton::buttonColourId,
                                 f ? juce::Colour (0xFFC0392B) : juce::Colour (0xFF2A2A2A));
         clearButton.setEnabled (! f);
+        for (int sl = 0; sl < kNumSlots; ++sl)
+            slotButtons[sl].setEnabled (! f);
         for (int ch = 0; ch < kNumChannels; ++ch)
             for (int s = 0; s < kNumSteps; ++s)
                 if (stepButtons[ch][s] != nullptr)
@@ -967,8 +1114,10 @@ public:
 
 private:
     Boom808Processor& processor;
-    juce::Label volHeader, eqHeader;
+    juce::Label volHeader, eqHeader, slotLabel, slotHint;
     juce::TextButton playButton, clearButton, freezeButton;
+    std::array<SlotButton, kNumSlots> slotButtons;
+    int lastSeenSlot = 0;
     MidiDragButton midiDragButton;
     PatternListPopup patternPopup;
     int popupChannel = -1;
@@ -997,14 +1146,41 @@ void Boom808Processor::setStateInformation (const void* data, int size)
         if (xml->hasTagName (apvts.state.getType()))
             apvts.replaceState (juce::ValueTree::fromXml (*xml));
 
-        if (auto* pat = xml->getChildByName ("PATTERN"))
+        if (auto* slots = xml->getChildByName ("SLOTS"))
         {
+            for (int sl = 0; sl < kNumSlots; ++sl)
+            {
+                for (int ch = 0; ch < kNumChannels; ++ch)
+                {
+                    auto row = slots->getStringAttribute (
+                        "s" + juce::String (sl) + "ch" + juce::String (ch));
+                    for (int s = 0; s < kNumSteps && s < row.length(); ++s)
+                        slotPatterns[sl][ch][s] = (row[s] == '1');
+                }
+            }
+            int sl = slots->getIntAttribute ("current", 0);
+            currentSlot = 0;
+            for (int ch = 0; ch < kNumChannels; ++ch)
+            {
+                for (int s = 0; s < kNumSteps; ++s)
+                    pattern[ch][s] = slotPatterns[juce::jlimit (0, kNumSlots - 1, sl)][ch][s];
+                presetIndex[ch] = 0;
+            }
+            currentSlot = juce::jlimit (0, kNumSlots - 1, sl);
+        }
+        else if (auto* pat = xml->getChildByName ("PATTERN"))
+        {
+            // v4 sessions have no SLOTS: the old pattern becomes slot A.
             for (int ch = 0; ch < kNumChannels; ++ch)
             {
                 auto row = pat->getStringAttribute ("ch" + juce::String (ch));
                 for (int s = 0; s < kNumSteps && s < row.length(); ++s)
+                {
                     pattern[ch][s] = (row[s] == '1');
+                    slotPatterns[0][ch][s] = pattern[ch][s];
+                }
             }
+            currentSlot = 0;
         }
 
         if (auto* ed = dynamic_cast<Boom808Editor*> (getActiveEditor()))
