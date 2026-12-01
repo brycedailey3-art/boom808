@@ -15,4 +15,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: Boom808-windows-latest
-          path: build/Boom808_artefacts/Release/VST3/Boom808 v2.vst3
+          path: build/Boom808_artefacts/Release/VST3/Boom808 v3.vst3
