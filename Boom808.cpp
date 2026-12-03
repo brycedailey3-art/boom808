@@ -1,12 +1,12 @@
-// Boom808 v6 — barebones 808 drum machine instrument.
+// Boom808 v7 — barebones 808 drum machine instrument.
 // 8 channels, 16-step sequencer, one fixed embedded 808 kit (real TR-808
-// samples, Michael Fischer set, free). No sample switching in v6.
-// Per channel: volume + tilt EQ. PATTERN button: hover shows the preset
-// list, mouse wheel steps through the presets — clicking never changes
-// the pattern. FREEZE locks all sequencer steps + CLEAR + pattern
-// changes, so a good pattern survives accidents. All patterns start
-// blank. MIDI notes C1..G1 (36..43) trigger the 8 sounds.
-// "MIDI DRAG" button drags the current pattern out as a .mid file.
+// samples, Michael Fischer set, free). Per channel: volume + tilt EQ.
+// PATTERN button: hover shows the preset list, mouse wheel steps through
+// the presets — clicking never changes the pattern. FREEZE locks all
+// sequencer steps + CLEAR + pattern changes, so a good pattern survives
+// accidents. All patterns start blank. MIDI notes C1..G1 (36..43)
+// trigger the 8 sounds. "MIDI DRAG" button drags the current pattern
+// out as a .mid file.
 // v5 — GLOBAL SLOTS: 4 slots (A-D), each stores all 8 channels.
 // Live workflow: keep Boom808 live in Studio One and edit steps in the
 // plugin while the song plays; drag MIDI only at the end, once the
@@ -24,19 +24,45 @@
 // (standalone test) starts at once. The PLAY button shows WAIT while
 // it waits. Once the pattern starts it runs on the internal clock
 // at the DAW BPM, as in v5.
+// v7 — QUANT SELECTOR + TRANSPORT FREEZE: the SYNC box picks the wait
+// length — Beat, 1 Bar (default), 2 Bars, 4 Bars. A bar is 4 quarter
+// notes (4/4). PLAY waits for the next boundary of that length, then
+// starts step 1 on the downbeat. PAUSE FIX: when Studio One pauses
+// or stops, Boom808 stops at once — the voices cut, the output goes
+// silent, the step freezes. On resume it picks up at the step that
+// matches the DAW playhead (step = floor(ppq * 4) % 16, next step at
+// the next 16th boundary), so it stays in sync. No playhead still
+// runs on the internal clock, as before.
+// v7 — DROPDOWN CLICK + CUSTOM PRESETS: clicking a row in the preset
+// dropdown selects it. Right-click the PATTERN button saves the live
+// pattern as Custom 1, Custom 2, in order (max 8 per channel).
+// Right-click a custom row in the dropdown deletes it. Customs save
+// in the session.
+// v7 — SAMPLES TAB: a second page, same 8 x 16 grid, that stores
+// samples. Drop an audio file on a box to load it (cut to 30 s).
+// Click a filled box to hear it once. On the sequencer page, click
+// the drum name (kick, snare...) to pick which stored sample that
+// channel plays, or the built-in kit sound. Samples save in the
+// session as WAV data.
 
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_dsp/juce_dsp.h>
 #include <cmath>
+#include <atomic>
 #include <functional>
+#include <vector>
 
 #include "Boom808Samples.h"
 
 static constexpr int kNumChannels = 8;
 static constexpr int kNumSteps = 16;
 static constexpr int kNumSlots = 4;
+// v7 Samples tab: 16 stored samples per channel, 30 seconds max each
+// (longer files are cut to 30 s on load, never rejected).
+static constexpr int kMaxSamplesPerChannel = 16;
+static constexpr double kMaxSampleSeconds = 30.0;
 static constexpr int kSlotTriggerBase = 24; // MIDI 24..27 select slots A..D
 static const char* kSlotNames[kNumSlots] = { "A", "B", "C", "D" };
 static const char* kChannelNames[kNumChannels] =
@@ -68,6 +94,28 @@ static const char* kPresetNames[kNumChannels][3] =
     { "Downbeat", "Half", "Four" },       // Crash
 };
 
+// v7 custom presets: one saved pattern per entry, auto-named Custom N.
+// `number` never reuses a deleted number, so names stay unique.
+struct CustomPreset
+{
+    int number = 0;
+    bool steps[kNumSteps] = {};
+};
+static constexpr int kMaxCustomPresets = 8;
+
+// v7 stored sample: one user sample in the Samples tab. Immutable once
+// decoded, so the audio thread can hold a raw pointer to it: the bank
+// swaps the pointer atomically and the old object is only deleted
+// 40 s later (a voice plays at most 30 s), never mid-playback.
+struct StoredSample
+{
+    juce::String name;
+    juce::AudioBuffer<float> buffer;
+    double sampleRate = 44100.0;
+
+    bool isEmpty() const { return buffer.getNumSamples() <= 0; }
+};
+
 static inline float onePoleLP (float x, float& state, float coef)
 {
     state += coef * (x - state);
@@ -91,6 +139,11 @@ struct DrumVoice
     float velocity = 1.0f;
     uint32_t rng = 0x9E3779B9u;
     float lpState = 0.0f, hpState = 0.0f, hpPrev = 0.0f;
+    // v7: the stored sample this voice plays, captured at trigger time
+    // from the bank (nullptr = the built-in kit sample). The object
+    // stays alive while the voice plays (see StoredSample).
+    const StoredSample* sample = nullptr;
+    double sampleRateUsed = 44100.0;
 
     float noise()
     {
@@ -114,14 +167,29 @@ public:
         bpmParam = apvts.getRawParameterValue ("bpm");
         masterParam = apvts.getRawParameterValue ("master");
         playingParam = apvts.getRawParameterValue ("playing");
+        quantParam = apvts.getRawParameterValue ("quant");
 
         for (int ch = 0; ch < kNumChannels; ++ch)
         {
             volParam[ch] = apvts.getRawParameterValue ("vol" + juce::String (ch));
             muteParam[ch] = apvts.getRawParameterValue ("mute" + juce::String (ch));
             eqParam[ch] = apvts.getRawParameterValue ("eq" + juce::String (ch));
+            // v7: atomics start empty — std::atomic leaves its value
+            // uninitialised, so set every slot by hand. -1 = built-in kit.
+            activeSample[ch].store (-1);
+            for (int sl = 0; sl < kMaxSamplesPerChannel; ++sl)
+                bank[ch][sl].store (nullptr);
         }
         // All patterns start blank; the pattern button fills one in.
+    }
+
+    ~Boom808Processor() override
+    {
+        for (int ch = 0; ch < kNumChannels; ++ch)
+            for (int sl = 0; sl < kMaxSamplesPerChannel; ++sl)
+                delete bank[ch][sl].load();
+        for (auto& r : retired)
+            delete r.first;
     }
 
     void prepareToPlay (double sampleRate, int samplesPerBlock) override
@@ -156,6 +224,8 @@ public:
         wasPlaying = false;
         pendingStart = false;
         waitingForBeat = false;
+        transportFrozen = false;
+        wasHostPlaying = false;
         waitingFlag.store (false);
     }
 
@@ -171,7 +241,7 @@ public:
     bool hasEditor() const override { return true; }
     juce::AudioProcessorEditor* createEditor() override;
 
-    const juce::String getName() const override { return "Boom808 v6"; }
+    const juce::String getName() const override { return "Boom808 v7"; }
     bool acceptsMidi() const override { return true; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
@@ -201,11 +271,71 @@ public:
 
     // Wheel only: dir +1 = next preset, -1 = previous. Clicking never
     // changes the pattern, and FREEZE blocks this from the editor side.
+    // v7: the wheel cycles all presets — Blank + 3 built-ins + customs.
     void stepPreset (int ch, int dir)
     {
         if (ch < 0 || ch >= kNumChannels) return;
-        presetIndex[ch] = (presetIndex[ch] + dir + 4) % 4;
+        int count = getPresetCount (ch);
+        presetIndex[ch] = (presetIndex[ch] + dir + count) % count;
         applyPreset (ch);
+    }
+
+    // v7: click a row in the preset dropdown to select it.
+    void selectPreset (int ch, int idx)
+    {
+        if (ch < 0 || ch >= kNumChannels) return;
+        if (idx < 0 || idx >= getPresetCount (ch)) return;
+        presetIndex[ch] = idx;
+        applyPreset (ch);
+    }
+
+    // v7: right-click the PATTERN button saves the live pattern as a
+    // custom preset, auto-named Custom 1, Custom 2, in order. The new
+    // preset becomes the current one. Returns false at the cap of 8.
+    bool saveCurrentPatternAsCustom (int ch)
+    {
+        if (ch < 0 || ch >= kNumChannels) return false;
+        if ((int) customPatterns[ch].size() >= kMaxCustomPresets) return false;
+        CustomPreset cp;
+        cp.number = ++nextCustomNumber[ch];
+        for (int s = 0; s < kNumSteps; ++s)
+            cp.steps[s] = pattern[ch][s];
+        customPatterns[ch].push_back (cp);
+        presetIndex[ch] = 4 + (int) customPatterns[ch].size() - 1;
+        return true;
+    }
+
+    // v7: right-click a custom row in the dropdown deletes it. Only
+    // custom presets delete — Blank and the built-ins never do. If
+    // the deleted preset was current, the button goes back to PATTERN.
+    void deleteCustomPreset (int ch, int idx)
+    {
+        if (ch < 0 || ch >= kNumChannels || idx < 4) return;
+        int ci = idx - 4;
+        if (ci < 0 || ci >= (int) customPatterns[ch].size()) return;
+        customPatterns[ch].erase (customPatterns[ch].begin() + ci);
+        if (presetIndex[ch] == idx)
+            presetIndex[ch] = 0;
+        else if (presetIndex[ch] > idx)
+            presetIndex[ch]--;
+    }
+
+    // Preset rows for one channel: 0 Blank, 1..3 built-ins, 4+ customs.
+    int getPresetCount (int ch) const
+    {
+        if (ch < 0 || ch >= kNumChannels) return 4;
+        return 4 + (int) customPatterns[ch].size();
+    }
+
+    juce::String getPresetRowName (int ch, int idx) const
+    {
+        if (idx == 0) return "Blank";
+        if (idx >= 1 && idx <= 3) return kPresetNames[ch][idx - 1];
+        int ci = idx - 4;
+        if (ch >= 0 && ch < kNumChannels && ci >= 0
+            && ci < (int) customPatterns[ch].size())
+            return "Custom " + juce::String (customPatterns[ch][ci].number);
+        return {};
     }
 
     // ---- Global slots (v5) ----
@@ -236,14 +366,159 @@ public:
 
     void applyPreset (int ch)
     {
+        if (presetIndex[ch] >= 4)
+        {
+            int ci = presetIndex[ch] - 4;
+            if (ci >= 0 && ci < (int) customPatterns[ch].size())
+                for (int s = 0; s < kNumSteps; ++s)
+                    pattern[ch][s] = customPatterns[ch][ci].steps[s];
+            return;
+        }
         const char* p = kPresetPatterns[ch][presetIndex[ch]];
         for (int s = 0; s < kNumSteps; ++s)
             pattern[ch][s] = (p[s] == '1');
     }
 
-    const char* getPresetName (int ch) const
+    juce::String getPresetName (int ch) const
     {
-        return presetIndex[ch] == 0 ? "PATTERN" : kPresetNames[ch][presetIndex[ch] - 1];
+        return presetIndex[ch] == 0 ? "PATTERN" : getPresetRowName (ch, presetIndex[ch]);
+    }
+
+    // ---- v7 Samples tab ----
+    // Load a file into one storage slot. Decodes on the calling thread,
+    // cuts the sample to 30 s, and swaps the bank pointer atomically —
+    // the audio thread never touches the file. Returns false when the
+    // file is not a readable audio file or holds no samples.
+    bool loadSampleFromFile (int ch, int slot, const juce::File& file)
+    {
+        if (ch < 0 || ch >= kNumChannels || slot < 0 || slot >= kMaxSamplesPerChannel)
+            return false;
+        juce::AudioFormatManager formatManager;
+        formatManager.registerBasicFormats();
+        std::unique_ptr<juce::AudioFormatReader> reader (
+            formatManager.createReaderFor (file));
+        if (reader == nullptr)
+            return false;
+        int maxSamples = (int) (kMaxSampleSeconds * reader->sampleRate);
+        int toRead = juce::jmin ((int) reader->lengthInSamples, maxSamples);
+        if (toRead <= 0)
+            return false;
+        auto* s = new StoredSample();
+        s->name = file.getFileNameWithoutExtension();
+        s->sampleRate = reader->sampleRate;
+        s->buffer.setSize ((int) reader->numChannels, toRead);
+        reader->read (&s->buffer, 0, toRead, 0, true, true);
+        retire (bank[ch][slot].exchange (s, std::memory_order_acq_rel));
+        return true;
+    }
+
+    // Pick the sound a channel plays: -1 = built-in kit, else a slot.
+    void selectSample (int ch, int slot)
+    {
+        if (ch < 0 || ch >= kNumChannels) return;
+        if (slot >= 0 && (slot >= kMaxSamplesPerChannel || getBankSample (ch, slot) == nullptr))
+            return;
+        activeSample[ch].store (slot);
+    }
+
+    int getActiveSample (int ch) const
+    {
+        if (ch < 0 || ch >= kNumChannels) return -1;
+        return activeSample[ch].load();
+    }
+
+    // Step through the picker list (Built-in + filled slots), skipping
+    // empty slots. Used by the sample popup wheel.
+    void stepSample (int ch, int dir)
+    {
+        if (ch < 0 || ch >= kNumChannels) return;
+        auto rows = getSampleRows (ch);
+        if (rows.isEmpty()) return;
+        int cur = getSampleRowForActive (ch);
+        int next = (cur + dir + rows.size()) % rows.size();
+        selectSample (ch, rows[next]);
+    }
+
+    // Picker rows for one channel: row 0 = Built-in, the rest are the
+    // filled slots in slot order. Each row holds its slot number, or -1.
+    juce::Array<int> getSampleRows (int ch) const
+    {
+        juce::Array<int> rows;
+        rows.add (-1);
+        for (int sl = 0; sl < kMaxSamplesPerChannel; ++sl)
+            if (getBankSample (ch, sl) != nullptr)
+                rows.add (sl);
+        return rows;
+    }
+
+    juce::StringArray getSampleNames (int ch) const
+    {
+        juce::StringArray names;
+        names.add ("Built-in");
+        for (int sl = 0; sl < kMaxSamplesPerChannel; ++sl)
+        {
+            auto* s = getBankSample (ch, sl);
+            if (s != nullptr)
+                names.add (juce::String (sl + 1) + ": " + s->name);
+        }
+        return names;
+    }
+
+    int getSampleRowForActive (int ch) const
+    {
+        return getSampleRows (ch).indexOf (getActiveSample (ch));
+    }
+
+    juce::String getSampleSlotName (int ch, int slot) const
+    {
+        auto* s = getBankSample (ch, slot);
+        return s != nullptr ? s->name : juce::String();
+    }
+
+    bool hasSample (int ch, int slot) const
+    {
+        return getBankSample (ch, slot) != nullptr;
+    }
+
+    // Click a filled box on the Samples page: the sound plays once.
+    // The request crosses to the audio thread; the voice starts on
+    // the next block, even while the transport is stopped.
+    void triggerPreview (int ch, int slot)
+    {
+        if (ch < 0 || ch >= kNumChannels || slot < 0 || slot >= kMaxSamplesPerChannel)
+            return;
+        if (getBankSample (ch, slot) == nullptr)
+            return;
+        previewRequest.store (ch * kMaxSamplesPerChannel + slot);
+    }
+
+    const StoredSample* getBankSample (int ch, int slot) const
+    {
+        if (ch < 0 || ch >= kNumChannels || slot < 0 || slot >= kMaxSamplesPerChannel)
+            return nullptr;
+        return bank[ch][slot].load (std::memory_order_acquire);
+    }
+
+    // A replaced sample stays alive 40 s so any voice still playing
+    // it finishes first (max sample 30 s). The editor timer calls
+    // reclaimRetiredSamples; the destructor frees what is left.
+    void retire (StoredSample* old)
+    {
+        if (old != nullptr)
+            retired.push_back ({ old, juce::Time::getCurrentTime().toMilliseconds() });
+    }
+
+    void reclaimRetiredSamples()
+    {
+        juce::int64 now = juce::Time::getCurrentTime().toMilliseconds();
+        for (int i = (int) retired.size() - 1; i >= 0; --i)
+        {
+            if (now - retired[i].second > 40000)
+            {
+                delete retired[i].first;
+                retired.erase (retired.begin() + i);
+            }
+        }
     }
 
     double getBpmValue() const
@@ -256,6 +531,12 @@ public:
     bool getPlayingState() const
     {
         return playingParam != nullptr && playingParam->load() > 0.5f;
+    }
+
+    // v7: SYNC choice index — 0 Beat, 1 = 1 Bar, 2 = 2 Bars, 3 = 4 Bars.
+    int getQuantIndex() const
+    {
+        return quantParam != nullptr ? (int) quantParam->load() : 1;
     }
 
     bool isChannelMuted (int ch) const
@@ -310,6 +591,9 @@ public:
     bool slotPatterns[kNumSlots][kNumChannels][kNumSteps] = {};
     int currentSlot = 0;
     int presetIndex[kNumChannels] = {};
+    // v7 custom presets per channel + the next Custom N number.
+    std::vector<CustomPreset> customPatterns[kNumChannels];
+    int nextCustomNumber[kNumChannels] = {};
     juce::AudioProcessorValueTreeState apvts;
 
 private:
@@ -319,6 +603,11 @@ private:
 
         layout.add (std::make_unique<juce::AudioParameterBool> (
             juce::ParameterID { "playing", 1 }, "Playing", false));
+        // v7: how long PLAY waits for — Beat, 1 Bar, 2 Bars, 4 Bars.
+        // Default 1 Bar: PLAY starts step 1 on the next downbeat.
+        layout.add (std::make_unique<juce::AudioParameterChoice> (
+            juce::ParameterID { "quant", 1 }, "Sync",
+            juce::StringArray { "Beat", "1 Bar", "2 Bars", "4 Bars" }, 1));
         layout.add (std::make_unique<juce::AudioParameterFloat> (
             juce::ParameterID { "bpm", 1 }, "BPM",
             juce::NormalisableRange<float> (60.0f, 200.0f, 1.0f), 140.0f));
@@ -356,6 +645,11 @@ private:
         v.lpState = 0.0f;
         v.hpState = 0.0f;
         v.hpPrev = 0.0f;
+        // v7: capture the channel's current sound now, so a sample
+        // picked mid-hit never swaps the sound under a playing voice.
+        int act = activeSample[ch].load();
+        v.sample = (act >= 0) ? getBankSample (ch, act) : nullptr;
+        v.sampleRateUsed = (v.sample != nullptr) ? v.sample->sampleRate : sampleRates[ch];
     }
 
     float renderVoice (int ch, DrumVoice& v);
@@ -365,6 +659,7 @@ private:
     std::atomic<float>* bpmParam = nullptr;
     std::atomic<float>* masterParam = nullptr;
     std::atomic<float>* playingParam = nullptr;
+    std::atomic<float>* quantParam = nullptr;
     std::atomic<float>* volParam[kNumChannels] = {};
     std::atomic<float>* muteParam[kNumChannels] = {};
     std::atomic<float>* eqParam[kNumChannels] = {};
@@ -387,6 +682,21 @@ private:
     // = sample missing -> renderVoice falls back to synthesis.
     std::array<juce::AudioBuffer<float>, kNumChannels> sampleBuffers;
     std::array<double, kNumChannels> sampleRates = {};
+    // v7 sample bank: one stored sample per slot, swapped atomically.
+    // The audio thread only reads; the message thread only swaps.
+    std::atomic<StoredSample*> bank[kNumChannels][kMaxSamplesPerChannel];
+    std::atomic<int> activeSample[kNumChannels]; // -1 = built-in kit
+    std::vector<std::pair<StoredSample*, juce::int64>> retired;
+    // Preview voice: click a filled box, the sound plays once.
+    struct PreviewVoice
+    {
+        bool active = false;
+        const StoredSample* sample = nullptr;
+        double pos = 0.0;
+        double sr = 44100.0;
+    };
+    PreviewVoice previewVoice;
+    std::atomic<int> previewRequest { -1 }; // ch * 16 + slot, or -1
     bool samplesLoaded = false;
     double sampleRateHz = 44100.0;
     double samplesToNextStep = 0.0;
@@ -394,11 +704,15 @@ private:
     bool wasPlaying = false;
 
     // v6 quantized start: PLAY arms, then the pattern starts on the
-    // next DAW beat. pendingStart = PLAY on, DAW stopped, wait for
-    // the transport. waitingForBeat = DAW playing, count down to the
-    // next whole beat (waitTargetBeat, in ppq quarter notes).
+    // next DAW boundary. pendingStart = PLAY on, DAW stopped, wait
+    // for the transport. waitingForBeat = DAW playing, count down
+    // to the next boundary (waitTargetBeat, in ppq quarter notes).
+    // v7: transportFrozen = Studio One paused/stopped mid-pattern;
+    // the step freezes until the transport plays again.
     bool pendingStart = false;
     bool waitingForBeat = false;
+    bool transportFrozen = false;
+    bool wasHostPlaying = false;
     double waitTargetBeat = 0.0;
     double samplesUntilBeat = 0.0;
     std::atomic<bool> waitingFlag { false };
@@ -412,18 +726,33 @@ private:
         samplesToNextStep = samplesPerStep;
         pendingStart = false;
         waitingForBeat = false;
+        transportFrozen = false;
         waitingFlag.store (false);
         for (int ch = 0; ch < kNumChannels; ++ch)
             if (pattern[ch][0] && muteParam[ch] != nullptr && ! muteParam[ch]->load())
                 triggerVoice (ch, 1.0f);
     }
 
-    // Arm a quantized wait for the next whole beat after ppq.
-    // Returns true when the wait starts; false when ppq sits on a
-    // beat already (caller starts at once instead).
-    bool armWaitForNextBeat (double ppq, double bpm)
+    // v7: SYNC spacing in quarter notes — Beat 1, 1 Bar 4, 2 Bars 8,
+    // 4 Bars 16. A bar is 4 quarter notes (4/4).
+    double quantBeats() const
     {
-        double nextBeat = std::ceil (ppq - 1e-4);
+        switch (getQuantIndex())
+        {
+            case 0:  return 1.0;
+            case 2:  return 8.0;
+            case 3:  return 16.0;
+            default: return 4.0;
+        }
+    }
+
+    // Arm a quantized wait for the next SYNC boundary after ppq.
+    // Returns true when the wait starts; false when ppq sits on a
+    // boundary already (caller starts at once instead).
+    bool armWaitForNextBoundary (double ppq, double bpm)
+    {
+        double spacing = quantBeats();
+        double nextBeat = std::ceil (ppq / spacing - 1e-4) * spacing;
         if (nextBeat <= ppq + 1e-4)
             return false;
         waitTargetBeat = nextBeat;
@@ -432,6 +761,38 @@ private:
         pendingStart = false;
         waitingFlag.store (true);
         return true;
+    }
+
+    // v7 pause fix: pick up at the step that matches the DAW
+    // playhead. step = floor(ppq * 4) % 16 (16ths in 4/4). If ppq
+    // sits on a 16th boundary, that step sounds now; otherwise the
+    // step already sounded before the pause, so wait for the next
+    // 16th boundary without retriggering it.
+    void resyncToPlayhead (double ppq, double bpm)
+    {
+        double steps = ppq * 4.0;
+        double fl = std::floor (steps + 1e-4);
+        int step = (int) fl % kNumSteps;
+        if (step < 0) step += kNumSteps;
+        currentStep = step;
+        double frac = steps - fl;
+        double samplesPerStep = (60.0 / bpm / 4.0) * sampleRateHz;
+        pendingStart = false;
+        waitingForBeat = false;
+        transportFrozen = false;
+        waitingFlag.store (false);
+        if (frac < 1e-3)
+        {
+            samplesToNextStep = samplesPerStep;
+            for (int ch = 0; ch < kNumChannels; ++ch)
+                if (pattern[ch][currentStep] && muteParam[ch] != nullptr
+                    && ! muteParam[ch]->load())
+                    triggerVoice (ch, 1.0f);
+        }
+        else
+        {
+            samplesToNextStep = (1.0 - frac) * samplesPerStep;
+        }
     }
 
     float hpSnare = 0.0f, lpSnare = 0.0f;
@@ -445,7 +806,8 @@ private:
 float Boom808Processor::renderVoice (int ch, DrumVoice& v)
 {
     // Real sample first; synthesis is only the fallback if a sample is missing.
-    if (sampleBuffers[ch].getNumSamples() > 0)
+    // v7: a picked stored sample counts as a real sample too.
+    if (v.sample != nullptr || sampleBuffers[ch].getNumSamples() > 0)
         return renderSample (ch, v);
 
     const double dt = 1.0 / sampleRateHz;
@@ -540,25 +902,38 @@ float Boom808Processor::renderVoice (int ch, DrumVoice& v)
 // the host rate may differ). Mono files, so channels are averaged if needed.
 float Boom808Processor::renderSample (int ch, DrumVoice& v)
 {
-    auto& buf = sampleBuffers[ch];
-    const int numSamples = buf.getNumSamples();
+    // v7: a voice plays the stored sample captured at trigger time,
+    // or the built-in kit sample when none is picked for the channel.
+    const juce::AudioBuffer<float>* buf = nullptr;
+    double sr = 44100.0;
+    if (v.sample != nullptr && ! v.sample->isEmpty())
+    {
+        buf = &v.sample->buffer;
+        sr = v.sample->sampleRate;
+    }
+    else
+    {
+        buf = &sampleBuffers[ch];
+        sr = sampleRates[ch];
+    }
+    const int numSamples = buf->getNumSamples();
     if (numSamples <= 0)
     {
         v.active = false;
         return 0.0f;
     }
 
-    const double inc = (sampleRates[ch] > 0.0 ? sampleRates[ch] : 44100.0) / sampleRateHz;
+    const double inc = (sr > 0.0 ? sr : 44100.0) / sampleRateHz;
     const int pos = (int) v.samplePos;
     const float frac = (float) (v.samplePos - pos);
 
-    auto sampleAt = [&buf] (int p)
+    auto sampleAt = [buf] (int p)
     {
-        if (p < 0 || p >= buf.getNumSamples()) return 0.0f;
+        if (p < 0 || p >= buf->getNumSamples()) return 0.0f;
         float s = 0.0f;
-        for (int c = 0; c < buf.getNumChannels(); ++c)
-            s += buf.getSample (c, p);
-        return s / (float) juce::jmax (1, buf.getNumChannels());
+        for (int c = 0; c < buf->getNumChannels(); ++c)
+            s += buf->getSample (c, p);
+        return s / (float) juce::jmax (1, buf->getNumChannels());
     };
 
     float out = sampleAt (pos) + frac * (sampleAt (pos + 1) - sampleAt (pos));
@@ -649,12 +1024,13 @@ void Boom808Processor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
     {
         pendingStart = false;
         waitingForBeat = false;
+        transportFrozen = false;
         waitingFlag.store (false);
     }
     else if (! wasPlaying)
     {
-        // PLAY just pressed: start at once only on a beat, or with
-        // no DAW clock. Otherwise wait for the next whole beat.
+        // PLAY just pressed: start at once only on a SYNC boundary,
+        // or with no DAW clock. Otherwise wait for the next boundary.
         if (! hasPlayhead || ! hasPpq)
             startPatternNow (samplesPerStep);
         else if (! hostPlaying)
@@ -663,16 +1039,16 @@ void Boom808Processor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
             waitingForBeat = false;
             waitingFlag.store (true);
         }
-        else if (! armWaitForNextBeat (ppq, bpm))
+        else if (! armWaitForNextBoundary (ppq, bpm))
             startPatternNow (samplesPerStep);
     }
     else if (pendingStart)
     {
         // PLAY pressed while Studio One stopped: wait for transport,
-        // then wait for the next beat.
+        // then wait for the next SYNC boundary.
         if (! hasPlayhead || ! hasPpq)
             startPatternNow (samplesPerStep);
-        else if (hostPlaying && ! armWaitForNextBeat (ppq, bpm))
+        else if (hostPlaying && ! armWaitForNextBoundary (ppq, bpm))
             startPatternNow (samplesPerStep);
     }
     else if (waitingForBeat && hasPlayhead && ! hostPlaying)
@@ -681,7 +1057,32 @@ void Boom808Processor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
         waitingForBeat = false;
         pendingStart = true;
     }
+    else if (transportFrozen)
+    {
+        // v7 pause fix: frozen mid-pattern. Resume picks up at the
+        // step that matches the DAW playhead. No ppq: just unfreeze
+        // and keep the frozen step position on the internal clock.
+        if (hasPlayhead && hostPlaying)
+        {
+            if (hasPpq)
+                resyncToPlayhead (ppq, bpm);
+            else
+                transportFrozen = false;
+        }
+    }
+    else if (hasPlayhead && wasHostPlaying && ! hostPlaying)
+    {
+        // Studio One paused or stopped mid-pattern: cut the voices
+        // at once and freeze the step. The sample loop below stays
+        // silent for the sequencer until the transport plays again.
+        // Space bar stop and the transport pause button both report
+        // isPlaying false — this one path covers both.
+        for (int ch = 0; ch < kNumChannels; ++ch)
+            voices[ch].active = false;
+        transportFrozen = true;
+    }
     wasPlaying = playing;
+    wasHostPlaying = hostPlaying;
 
     for (int ch = 0; ch < kNumChannels; ++ch)
     {
@@ -693,6 +1094,53 @@ void Boom808Processor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
         }
     }
 
+    // v7 preview: a click on a filled sample box starts the sound once,
+    // on the next block, even while the transport is stopped.
+    int previewReq = previewRequest.exchange (-1);
+    if (previewReq >= 0)
+    {
+        int pch = previewReq / kMaxSamplesPerChannel;
+        int psl = previewReq % kMaxSamplesPerChannel;
+        auto* s = getBankSample (pch, psl);
+        if (s != nullptr && ! s->isEmpty())
+        {
+            previewVoice.active = true;
+            previewVoice.sample = s;
+            previewVoice.pos = 0.0;
+            previewVoice.sr = s->sampleRate;
+        }
+    }
+
+    // Preview plays raw (no mute, volume or EQ): it is an audition.
+    auto renderPreview = [this] () -> float
+    {
+        if (! previewVoice.active || previewVoice.sample == nullptr)
+            return 0.0f;
+        const auto& pbuf = previewVoice.sample->buffer;
+        int pnum = pbuf.getNumSamples();
+        if (pnum <= 0)
+        {
+            previewVoice.active = false;
+            return 0.0f;
+        }
+        double pinc = (previewVoice.sr > 0.0 ? previewVoice.sr : 44100.0) / sampleRateHz;
+        int ppos = (int) previewVoice.pos;
+        float pfrac = (float) (previewVoice.pos - ppos);
+        auto at = [&pbuf] (int p)
+        {
+            if (p < 0 || p >= pbuf.getNumSamples()) return 0.0f;
+            float s = 0.0f;
+            for (int c = 0; c < pbuf.getNumChannels(); ++c)
+                s += pbuf.getSample (c, p);
+            return s / (float) juce::jmax (1, pbuf.getNumChannels());
+        };
+        float o = at (ppos) + pfrac * (at (ppos + 1) - at (ppos));
+        previewVoice.pos += pinc;
+        if (previewVoice.pos >= pnum)
+            previewVoice.active = false;
+        return o * 0.9f;
+    };
+
     auto* outL = buffer.getWritePointer (0);
     auto* outR = buffer.getNumChannels() > 1 ? buffer.getWritePointer (1) : nullptr;
 
@@ -702,11 +1150,11 @@ void Boom808Processor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
         {
             if (waitingForBeat)
             {
-                // Count down to the next DAW beat, then start step 1.
+                // Count down to the next SYNC boundary, then start step 1.
                 if (--samplesUntilBeat <= 0.0)
                     startPatternNow (samplesPerStep);
             }
-            else if (! pendingStart)
+            else if (! pendingStart && ! transportFrozen)
             {
                 if (--samplesToNextStep <= 0.0)
                 {
@@ -718,6 +1166,8 @@ void Boom808Processor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
                 }
             }
             // pendingStart: PLAY is armed, Studio One stopped — silent.
+            // transportFrozen: Studio One paused — step frozen, silent.
+            // (Live MIDI hits still sound: voices keep rendering below.)
         }
 
         float out = 0.0f;
@@ -729,6 +1179,7 @@ void Boom808Processor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
             v = eqHigh[ch].processSample (v);
             out += v * volParam[ch]->load();
         }
+        out += renderPreview();
 
         out = std::tanh (out * master * 0.9f);
         outL[s] = out;
@@ -772,6 +1223,61 @@ void Boom808Processor::getStateInformation (juce::MemoryBlock& destData)
         }
     }
     xml->addChildElement (slots);
+    // v7: custom presets per channel + the next Custom N number, so
+    // saved patterns and their names survive a session reload.
+    auto* customs = new juce::XmlElement ("CUSTOMS");
+    for (int ch = 0; ch < kNumChannels; ++ch)
+    {
+        customs->setAttribute ("ch" + juce::String (ch) + "next", nextCustomNumber[ch]);
+        for (int i = 0; i < (int) customPatterns[ch].size(); ++i)
+        {
+            juce::String row;
+            for (int s = 0; s < kNumSteps; ++s)
+                row += customPatterns[ch][i].steps[s] ? "1" : "0";
+            customs->setAttribute ("ch" + juce::String (ch) + "num" + juce::String (i),
+                                   customPatterns[ch][i].number);
+            customs->setAttribute ("ch" + juce::String (ch) + "pat" + juce::String (i), row);
+        }
+    }
+    xml->addChildElement (customs);
+    // v7: stored samples per channel + the picked sound per channel.
+    // Each filled slot is stored as a 16-bit WAV, base64 in the XML,
+    // so the samples travel with the Studio One session.
+    auto* smp = new juce::XmlElement ("SAMPLES");
+    for (int ch = 0; ch < kNumChannels; ++ch)
+    {
+        smp->setAttribute ("ch" + juce::String (ch) + "active", getActiveSample (ch));
+        for (int sl = 0; sl < kMaxSamplesPerChannel; ++sl)
+        {
+            auto* s = getBankSample (ch, sl);
+            if (s == nullptr || s->isEmpty())
+                continue;
+            juce::MemoryBlock mb;
+            {
+                juce::WavAudioFormat wav;
+                // The writer owns the stream; it writes into mb.
+                auto* mos = new juce::MemoryOutputStream (mb, false);
+                if (auto* w = wav.createWriterFor (mos, s->sampleRate,
+                        (unsigned int) s->buffer.getNumChannels(), 16, {}, 0))
+                {
+                    w->writeFromAudioSampleBuffer (s->buffer, 0, s->buffer.getNumSamples());
+                    delete w;
+                }
+                else
+                {
+                    delete mos;
+                }
+            }
+            if (mb.getSize() == 0)
+                continue;
+            juce::String key = "ch" + juce::String (ch) + "s" + juce::String (sl);
+            smp->setAttribute (key + "name", s->name);
+            smp->setAttribute (key + "sr", s->sampleRate);
+            smp->setAttribute (key + "data",
+                juce::Base64::toBase64 (mb.getData(), mb.getSize()));
+        }
+    }
+    xml->addChildElement (smp);
     copyXmlToBinary (*xml, destData);
 }
 
@@ -820,12 +1326,25 @@ public:
 
 // PATTERN button: clicking never changes the pattern. The mouse wheel
 // steps through the presets, and hovering shows the preset list.
+// v7: right-click saves the live pattern as a custom preset.
 class PatternButton : public juce::TextButton
 {
 public:
     std::function<void (int)> onWheel;      // +1 = next preset, -1 = previous
     std::function<void()> onHoverEnter;
     std::function<void()> onHoverExit;
+    std::function<void()> onRightClick;     // v7: save as Custom N
+
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        if ((e.mods.isRightButtonDown() || e.mods.isPopupMenu())
+            && onRightClick != nullptr)
+        {
+            onRightClick();
+            return;
+        }
+        TextButton::mouseDown (e);
+    }
 
     void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails& wheel) override
     {
@@ -846,38 +1365,52 @@ public:
     }
 };
 
-// Hover list: the 4 presets for one channel (Blank + 3 named).
-// Display only — the wheel changes the preset, the highlight follows.
+// Hover list: the presets for one channel (Blank + 3 named + customs).
+// v7: CLICK a row to select it — the old list ignored clicks, so
+// hovering showed the presets but none of them could be picked.
+// Right-click a custom row to delete it (built-ins never delete).
+// The wheel still steps through the presets, the highlight follows.
 class PatternListPopup : public juce::Component
 {
 public:
     std::function<void (int)> onWheel;
     std::function<void()> onHoverExit;
+    std::function<void (int)> onSelectRow;  // v7: click selects the preset
+    std::function<void (int)> onDeleteRow;  // v7: right-click deletes a custom
 
     PatternListPopup()
     {
         setAlwaysOnTop (true);
-        for (int i = 0; i < 4; ++i)
+        for (int i = 0; i < kMaxRows; ++i)
         {
             rows[i].setFont (juce::Font (12.0f));
+            // Labels never take the click: it lands on the popup,
+            // which works out the row from the mouse position.
+            rows[i].setInterceptsMouseClicks (false, false);
             addAndMakeVisible (rows[i]);
         }
     }
 
-    void showFor (int ch, int current)
+    void showFor (int ch, int current, const juce::StringArray& names)
     {
-        for (int i = 0; i < 4; ++i)
+        numRows = juce::jlimit (1, kMaxRows, names.size());
+        for (int i = 0; i < kMaxRows; ++i)
         {
-            juce::String name = (i == 0) ? "Blank" : juce::String (kPresetNames[ch][i - 1]);
-            rows[i].setText (name, juce::dontSendNotification);
+            rows[i].setVisible (i < numRows);
+            if (i >= numRows)
+                continue;
+            rows[i].setText (names[i], juce::dontSendNotification);
             rows[i].setColour (juce::Label::textColourId,
                                i == current ? juce::Colours::white : juce::Colours::grey);
             rows[i].setColour (juce::Label::backgroundColourId,
                                i == current ? juce::Colour (0xFFFF7A1A)
                                             : juce::Colours::transparentBlack);
         }
+        resized();
         setVisible (true);
     }
+
+    int getNumRows() const { return numRows; }
 
     void paint (juce::Graphics& g) override
     {
@@ -888,8 +1421,20 @@ public:
 
     void resized() override
     {
-        for (int i = 0; i < 4; ++i)
+        for (int i = 0; i < numRows; ++i)
             rows[i].setBounds (4, 4 + i * 20, getWidth() - 8, 20);
+    }
+
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        int idx = (e.y - 4) / 20;
+        if (idx < 0 || idx >= numRows)
+            return;
+        if ((e.mods.isRightButtonDown() || e.mods.isPopupMenu())
+            && onDeleteRow != nullptr)
+            onDeleteRow (idx);
+        else if (onSelectRow != nullptr)
+            onSelectRow (idx);
     }
 
     void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails& wheel) override
@@ -905,7 +1450,32 @@ public:
     }
 
 private:
-    std::array<juce::Label, 4> rows;
+    static constexpr int kMaxRows = 4 + kMaxCustomPresets; // Blank + 3 + customs
+    std::array<juce::Label, kMaxRows> rows;
+    int numRows = 4;
+};
+
+// v7 Samples page: one storage box. Drop an audio file on it to load,
+// click a filled box to hear the sound once.
+class SampleSlotButton : public juce::TextButton,
+                         public juce::FileDragAndDropTarget
+{
+public:
+    std::function<void (const juce::StringArray&)> onDropFiles;
+
+    bool isInterestedInFileDrag (const juce::StringArray& files) override
+    {
+        for (auto& f : files)
+            if (juce::File (f).existsAsFile())
+                return true;
+        return false;
+    }
+
+    void filesDropped (const juce::StringArray& files, int, int) override
+    {
+        if (onDropFiles != nullptr)
+            onDropFiles (files);
+    }
 };
 
 // ---- Barebones editor: 8 x 16 step grid, mute + volume per row. ----
@@ -915,6 +1485,7 @@ class Boom808Editor : public juce::AudioProcessorEditor,
 public:
     using ButtonAttachment = juce::AudioProcessorValueTreeState::ButtonAttachment;
     using SliderAttachment = juce::AudioProcessorValueTreeState::SliderAttachment;
+    using ComboBoxAttachment = juce::AudioProcessorValueTreeState::ComboBoxAttachment;
 
     Boom808Editor (Boom808Processor& p)
         : AudioProcessorEditor (p), processor (p)
@@ -951,6 +1522,15 @@ public:
         freezeButton.onClick = [this] { setFrozen (freezeButton.getToggleState()); };
         addAndMakeVisible (freezeButton);
 
+        // v7 tabs: SEQUENCER and SAMPLES pages. Tabs sit at the very
+        // top; everything else moves down 28 px in resized().
+        sequencerTabButton.setButtonText ("SEQUENCER");
+        sequencerTabButton.onClick = [this] { showPage (false); };
+        addAndMakeVisible (sequencerTabButton);
+        samplesTabButton.setButtonText ("SAMPLES");
+        samplesTabButton.onClick = [this] { showPage (true); };
+        addAndMakeVisible (samplesTabButton);
+
         // v5 global slots: one slot stores the full kit. Click a slot to
         // select it for editing, wheel steps through slots, MIDI 24..27
         // select slots A..D from the Studio One timeline.
@@ -981,9 +1561,51 @@ public:
         slotHint.setFont (juce::Font (11.0f));
         addAndMakeVisible (slotHint);
 
+        // v7 SYNC: how long PLAY waits — Beat, 1 Bar, 2 Bars, 4 Bars.
+        syncLabel.setText ("SYNC", juce::dontSendNotification);
+        syncLabel.setFont (juce::Font (11.0f).boldened());
+        addAndMakeVisible (syncLabel);
+        syncBox.addItem ("Beat", 1);
+        syncBox.addItem ("1 Bar", 2);
+        syncBox.addItem ("2 Bars", 3);
+        syncBox.addItem ("4 Bars", 4);
+        syncBox.setTooltip ("How long PLAY waits: next beat, or next 1, 2 or 4 bars");
+        addAndMakeVisible (syncBox);
+        syncAttachment = std::make_unique<ComboBoxAttachment> (processor.apvts, "quant", syncBox);
+
         addAndMakeVisible (patternPopup);
         patternPopup.setVisible (false);
         patternPopup.onHoverExit = [this] { hidePatternPopupSoon(); };
+        patternPopup.onSelectRow = [this] (int idx)
+        {
+            if (frozen) return;
+            int ch = popupChannel;
+            if (ch < 0) return;
+            processor.selectPreset (ch, idx);
+            refreshSteps();
+        };
+        patternPopup.onDeleteRow = [this] (int idx)
+        {
+            if (frozen) return;
+            int ch = popupChannel;
+            if (ch < 0) return;
+            processor.deleteCustomPreset (ch, idx);
+            refreshSteps();
+            showPatternPopup (ch);
+        };
+
+        // v7 sample picker: click a drum name to pick that channel's
+        // sound. The wheel steps through Built-in + filled slots.
+        addAndMakeVisible (samplePopup);
+        samplePopup.setVisible (false);
+        samplePopup.onHoverExit = [this] { hideSamplePopupSoon(); };
+        samplePopup.onSelectRow = [this] (int idx)
+        {
+            int ch = samplePopupChannel;
+            if (ch < 0) return;
+            processor.selectSample (ch, processor.getSampleRows (ch)[idx]);
+            refreshSampleSlots();
+        };
 
         midiDragButton.setButtonText ("MIDI DRAG");
         midiDragButton.setTooltip ("Drag onto a Studio One track to drop the pattern as MIDI");
@@ -999,7 +1621,11 @@ public:
 
         for (int ch = 0; ch < kNumChannels; ++ch)
         {
-            labels[ch].setText (kChannelNames[ch], juce::dontSendNotification);
+            // v7: the drum name is a button — click it to pick which
+            // stored sample this channel plays (or the built-in sound).
+            labels[ch].setButtonText (kChannelNames[ch]);
+            labels[ch].setTooltip ("Click to pick the sound for this channel");
+            labels[ch].onClick = [this, ch] { showSamplePopup (ch); };
             addAndMakeVisible (labels[ch]);
 
             patternButtons[ch].setButtonText (processor.getPresetName (ch));
@@ -1011,6 +1637,15 @@ public:
             };
             patternButtons[ch].onHoverEnter = [this, ch] { showPatternPopup (ch); };
             patternButtons[ch].onHoverExit = [this] { hidePatternPopupSoon(); };
+            patternButtons[ch].onRightClick = [this, ch]
+            {
+                if (frozen) return;
+                if (processor.saveCurrentPatternAsCustom (ch))
+                {
+                    refreshSteps();
+                    showPatternPopup (ch);
+                }
+            };
             addAndMakeVisible (patternButtons[ch]);
 
             for (int s = 0; s < kNumSteps; ++s)
@@ -1048,13 +1683,41 @@ public:
             addAndMakeVisible (eqSliders[ch]);
             eqAttachments[ch] = std::make_unique<SliderAttachment> (
                 processor.apvts, "eq" + juce::String (ch), eqSliders[ch]);
+
+            // v7 Samples page: 16 storage boxes per channel. Drop a
+            // file on a box to load it, click a filled box to hear it.
+            for (int sl = 0; sl < kMaxSamplesPerChannel; ++sl)
+            {
+                auto b = std::make_unique<SampleSlotButton>();
+                b->setButtonText (juce::String (sl + 1));
+                b->setTooltip ("Drop a sample here. Click a filled box to hear it.");
+                b->onClick = [this, ch, sl]
+                {
+                    if (processor.hasSample (ch, sl))
+                        processor.triggerPreview (ch, sl);
+                };
+                b->onDropFiles = [this, ch, sl] (const juce::StringArray& files)
+                {
+                    for (auto& f : files)
+                    {
+                        if (processor.loadSampleFromFile (ch, sl, juce::File (f)))
+                            break; // first readable file wins
+                    }
+                    refreshSampleSlots();
+                };
+                addAndMakeVisible (b.get());
+                b->setVisible (false); // sequencer page shows first
+                sampleSlotButtons[ch][sl] = std::move (b);
+            }
         }
 
         refreshSteps();
+        refreshSampleSlots();
+        showPage (false);
         updateSlotButtons();
         lastSeenSlot = processor.getCurrentSlot();
         startTimer (100); // pick up slot switches from MIDI trigger notes
-        setSize (1080, 440);
+        setSize (1080, 468);
     }
 
     void paint (juce::Graphics& g) override
@@ -1068,23 +1731,28 @@ public:
 
     void resized() override
     {
-        slotLabel.setBounds (10, 8, 40, 24);
+        // v7 tabs take the top 28 px; every row below shifts down.
+        sequencerTabButton.setBounds (10, 4, 110, 24);
+        samplesTabButton.setBounds (124, 4, 110, 24);
+        slotLabel.setBounds (10, 36, 40, 24);
         for (int sl = 0; sl < kNumSlots; ++sl)
-            slotButtons[sl].setBounds (55 + sl * 36, 8, 32, 24);
-        slotHint.setBounds (205, 8, 120, 24);
+            slotButtons[sl].setBounds (55 + sl * 36, 36, 32, 24);
+        slotHint.setBounds (205, 36, 120, 24);
+        syncLabel.setBounds (340, 36, 45, 24);
+        syncBox.setBounds (390, 36, 100, 24);
 
-        playButton.setBounds (10, 44, 90, 30);
-        bpmSlider.setBounds (150, 44, 170, 30);
-        masterSlider.setBounds (390, 44, 170, 30);
-        midiDragButton.setBounds (860, 44, 110, 30);
-        clearButton.setBounds (980, 44, 90, 30);
-        freezeButton.setBounds (700, 44, 90, 30);
-        volHeader.setBounds (870, 72, 80, 16);
-        eqHeader.setBounds (955, 72, 115, 16);
+        playButton.setBounds (10, 72, 90, 30);
+        bpmSlider.setBounds (150, 72, 170, 30);
+        masterSlider.setBounds (390, 72, 170, 30);
+        midiDragButton.setBounds (860, 72, 110, 30);
+        clearButton.setBounds (980, 72, 90, 30);
+        freezeButton.setBounds (700, 72, 90, 30);
+        volHeader.setBounds (870, 100, 80, 16);
+        eqHeader.setBounds (955, 100, 115, 16);
 
         for (int ch = 0; ch < kNumChannels; ++ch)
         {
-            int y = 90 + ch * 42;
+            int y = 118 + ch * 42;
             labels[ch].setBounds (10, y, 50, 40);
             patternButtons[ch].setBounds (62, y, 88, 40);
             for (int s = 0; s < kNumSteps; ++s)
@@ -1093,6 +1761,9 @@ public:
             muteButtons[ch].setBounds (835, y, 30, 40);
             volSliders[ch].setBounds (870, y, 80, 40);
             eqSliders[ch].setBounds (955, y, 115, 40);
+            for (int sl = 0; sl < kMaxSamplesPerChannel; ++sl)
+                if (sampleSlotButtons[ch][sl] != nullptr)
+                    sampleSlotButtons[ch][sl]->setBounds (155 + sl * 42, y, 40, 40);
         }
     }
 
@@ -1133,6 +1804,8 @@ public:
         if (processor.getCurrentSlot() != lastSeenSlot)
             refreshSteps();
 
+        processor.reclaimRetiredSamples();
+
         juce::String want = processor.isWaitingForBeat() ? "WAIT"
             : processor.getPlayingState() ? "STOP" : "PLAY";
         if (playButton.getButtonText() != want)
@@ -1143,7 +1816,15 @@ public:
     {
         patternButtons[ch].setButtonText (processor.getPresetName (ch));
         if (patternPopup.isVisible() && popupChannel == ch)
-            patternPopup.showFor (ch, processor.presetIndex[ch]);
+            patternPopup.showFor (ch, processor.presetIndex[ch], getPresetNames (ch));
+    }
+
+    juce::StringArray getPresetNames (int ch) const
+    {
+        juce::StringArray names;
+        for (int i = 0; i < processor.getPresetCount (ch); ++i)
+            names.add (processor.getPresetRowName (ch, i));
+        return names;
     }
 
     // FREEZE on: steps, CLEAR and preset changes stop. Play, BPM, master,
@@ -1180,10 +1861,110 @@ public:
         };
         int bx = patternButtons[ch].getX();
         int by = patternButtons[ch].getBottom() + 2;
-        if (by + 88 > getHeight())
-            by = patternButtons[ch].getY() - 88 - 2;
-        patternPopup.setBounds (bx, by, 120, 88);
-        patternPopup.showFor (ch, processor.presetIndex[ch]);
+        int height = 8 + processor.getPresetCount (ch) * 20;
+        if (by + height > getHeight())
+            by = patternButtons[ch].getY() - height - 2;
+        patternPopup.setBounds (bx, by, 120, height);
+        patternPopup.showFor (ch, processor.presetIndex[ch], getPresetNames (ch));
+    }
+
+    // v7 pages: sequencer controls hide on the Samples page, sample
+    // boxes hide on the sequencer page. Tabs, transport and the drum
+    // name buttons stay on both pages.
+    void showPage (bool samples)
+    {
+        samplesPage = samples;
+        sequencerTabButton.setColour (juce::TextButton::buttonColourId,
+            samples ? juce::Colour (0xFF2A2A2A) : juce::Colour (0xFFFF7A1A));
+        samplesTabButton.setColour (juce::TextButton::buttonColourId,
+            samples ? juce::Colour (0xFFFF7A1A) : juce::Colour (0xFF2A2A2A));
+        for (int ch = 0; ch < kNumChannels; ++ch)
+        {
+            patternButtons[ch].setVisible (! samples);
+            for (int s = 0; s < kNumSteps; ++s)
+                if (stepButtons[ch][s] != nullptr)
+                    stepButtons[ch][s]->setVisible (! samples);
+            muteButtons[ch].setVisible (! samples);
+            volSliders[ch].setVisible (! samples);
+            eqSliders[ch].setVisible (! samples);
+            for (int sl = 0; sl < kMaxSamplesPerChannel; ++sl)
+                if (sampleSlotButtons[ch][sl] != nullptr)
+                    sampleSlotButtons[ch][sl]->setVisible (samples);
+        }
+        volHeader.setVisible (! samples);
+        eqHeader.setVisible (! samples);
+        if (samples)
+        {
+            patternPopup.setVisible (false);
+            popupChannel = -1;
+        }
+        else
+        {
+            samplePopup.setVisible (false);
+            samplePopupChannel = -1;
+        }
+    }
+
+    void refreshSampleSlots()
+    {
+        for (int ch = 0; ch < kNumChannels; ++ch)
+        {
+            for (int sl = 0; sl < kMaxSamplesPerChannel; ++sl)
+            {
+                auto* b = sampleSlotButtons[ch][sl].get();
+                if (b == nullptr) continue;
+                bool filled = processor.hasSample (ch, sl);
+                juce::String name = processor.getSampleSlotName (ch, sl);
+                b->setButtonText (filled ? name.substring (0, 8)
+                                         : juce::String (sl + 1));
+                b->setTooltip (filled ? name
+                                      : "Drop a sample here. Click a filled box to hear it.");
+                b->setColour (juce::TextButton::buttonColourId,
+                    filled ? juce::Colour (0xFF8A4B12) : juce::Colour (0xFF242424));
+                // The picked sound for the channel gets white text.
+                b->setColour (juce::TextButton::textColourOffId,
+                    processor.getActiveSample (ch) == sl ? juce::Colours::white
+                                                         : juce::Colours::grey);
+            }
+        }
+    }
+
+    void showSamplePopup (int ch)
+    {
+        samplePopupChannel = ch;
+        samplePopup.onWheel = [this, ch] (int dir)
+        {
+            processor.stepSample (ch, dir);
+            refreshSampleSlots();
+        };
+        int bx = labels[ch].getX();
+        int by = labels[ch].getBottom() + 2;
+        int height = 8 + processor.getSampleNames (ch).size() * 20;
+        if (by + height > getHeight())
+            by = labels[ch].getY() - height - 2;
+        samplePopup.setBounds (bx, by, 140, height);
+        samplePopup.showFor (ch, processor.getSampleRowForActive (ch),
+                             processor.getSampleNames (ch));
+    }
+
+    void hideSamplePopupSoon()
+    {
+        juce::Component::SafePointer<Boom808Editor> safe (this);
+        juce::Timer::callAfterDelay (120, [safe]
+        {
+            if (safe == nullptr || ! safe->samplePopup.isVisible())
+                return;
+            int ch = safe->samplePopupChannel;
+            if (ch < 0)
+                return;
+            bool overButton = safe->labels[ch].isMouseOver (true);
+            bool overPopup = safe->samplePopup.isMouseOver (true);
+            if (! overButton && ! overPopup)
+            {
+                safe->samplePopup.setVisible (false);
+                safe->samplePopupChannel = -1;
+            }
+        });
     }
 
     // Hide only once the mouse has left both the button and the list,
@@ -1231,21 +2012,28 @@ public:
 
 private:
     Boom808Processor& processor;
-    juce::Label volHeader, eqHeader, slotLabel, slotHint;
+    juce::Label volHeader, eqHeader, slotLabel, slotHint, syncLabel;
+    juce::ComboBox syncBox;
     juce::TextButton playButton, clearButton, freezeButton;
+    juce::TextButton sequencerTabButton, samplesTabButton;
+    bool samplesPage = false;
     std::array<SlotButton, kNumSlots> slotButtons;
     int lastSeenSlot = 0;
     MidiDragButton midiDragButton;
     PatternListPopup patternPopup;
     int popupChannel = -1;
+    PatternListPopup samplePopup;
+    int samplePopupChannel = -1;
     bool frozen = false;
     juce::Slider bpmSlider, masterSlider;
-    std::array<juce::Label, kNumChannels> labels;
+    std::array<juce::TextButton, kNumChannels> labels;
     std::array<PatternButton, kNumChannels> patternButtons;
     std::array<std::array<std::unique_ptr<juce::TextButton>, kNumSteps>, kNumChannels> stepButtons;
+    std::array<std::array<std::unique_ptr<SampleSlotButton>, kMaxSamplesPerChannel>, kNumChannels> sampleSlotButtons;
     std::array<juce::TextButton, kNumChannels> muteButtons;
     std::array<juce::Slider, kNumChannels> volSliders, eqSliders;
     std::unique_ptr<ButtonAttachment> playAttachment;
+    std::unique_ptr<ComboBoxAttachment> syncAttachment;
     std::unique_ptr<SliderAttachment> bpmAttachment, masterAttachment;
     std::array<std::unique_ptr<ButtonAttachment>, kNumChannels> muteAttachments;
     std::array<std::unique_ptr<SliderAttachment>, kNumChannels> volAttachments, eqAttachments;
@@ -1300,8 +2088,92 @@ void Boom808Processor::setStateInformation (const void* data, int size)
             currentSlot = 0;
         }
 
+        // v7: custom presets. Old sessions have no CUSTOMS: the lists
+        // reset to empty. A fresh state replaces the old customs.
+        for (int ch = 0; ch < kNumChannels; ++ch)
+        {
+            customPatterns[ch].clear();
+            nextCustomNumber[ch] = 0;
+        }
+        if (auto* customs = xml->getChildByName ("CUSTOMS"))
+        {
+            for (int ch = 0; ch < kNumChannels; ++ch)
+            {
+                nextCustomNumber[ch] = customs->getIntAttribute (
+                    "ch" + juce::String (ch) + "next", 0);
+                for (int i = 0; i < kMaxCustomPresets; ++i)
+                {
+                    juce::String key = "ch" + juce::String (ch) + "pat" + juce::String (i);
+                    if (! customs->hasAttribute (key))
+                        break;
+                    CustomPreset cp;
+                    cp.number = customs->getIntAttribute (
+                        "ch" + juce::String (ch) + "num" + juce::String (i), i + 1);
+                    auto row = customs->getStringAttribute (key);
+                    for (int s = 0; s < kNumSteps && s < row.length(); ++s)
+                        cp.steps[s] = (row[s] == '1');
+                    customPatterns[ch].push_back (cp);
+                }
+            }
+        }
+
+        // v7: stored samples. Old sessions have no SAMPLES: the bank
+        // resets to empty and every channel plays the built-in kit.
+        for (int ch = 0; ch < kNumChannels; ++ch)
+        {
+            activeSample[ch].store (-1);
+            for (int sl = 0; sl < kMaxSamplesPerChannel; ++sl)
+                retire (bank[ch][sl].exchange (nullptr, std::memory_order_acq_rel));
+        }
+        if (auto* smp = xml->getChildByName ("SAMPLES"))
+        {
+            for (int ch = 0; ch < kNumChannels; ++ch)
+            {
+                int act = smp->getIntAttribute ("ch" + juce::String (ch) + "active", -1);
+                if (act >= 0 && act < kMaxSamplesPerChannel)
+                    activeSample[ch].store (act);
+                for (int sl = 0; sl < kMaxSamplesPerChannel; ++sl)
+                {
+                    juce::String key = "ch" + juce::String (ch) + "s" + juce::String (sl);
+                    if (! smp->hasAttribute (key + "data"))
+                        continue;
+                    juce::MemoryBlock mb;
+                    {
+                        juce::MemoryOutputStream mos (mb, false);
+                        if (! juce::Base64::convertFromBase64 (
+                                mos, smp->getStringAttribute (key + "data")))
+                            continue;
+                    }
+                    juce::MemoryInputStream* mis = new juce::MemoryInputStream (
+                        mb.getData(), mb.getSize(), false);
+                    juce::WavAudioFormat wav;
+                    // The reader owns the stream: it deletes it, so the
+                    // stream must be heap-allocated, never a stack object.
+                    std::unique_ptr<juce::AudioFormatReader> reader (
+                        wav.createReaderFor (mis, true));
+                    if (reader == nullptr)
+                        continue;
+                    auto* s = new StoredSample();
+                    s->name = smp->getStringAttribute (key + "name");
+                    s->sampleRate = smp->getDoubleAttribute (key + "sr", reader->sampleRate);
+                    s->buffer.setSize ((int) reader->numChannels,
+                                       (int) reader->lengthInSamples);
+                    reader->read (&s->buffer, 0, (int) reader->lengthInSamples, 0, true, true);
+                    if (s->isEmpty())
+                    {
+                        delete s;
+                        continue;
+                    }
+                    retire (bank[ch][sl].exchange (s, std::memory_order_acq_rel));
+                }
+            }
+        }
+
         if (auto* ed = dynamic_cast<Boom808Editor*> (getActiveEditor()))
+        {
             ed->refreshSteps();
+            ed->refreshSampleSlots();
+        }
     }
 }
 
