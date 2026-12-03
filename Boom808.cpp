@@ -1,6 +1,6 @@
-// Boom808 v5 — barebones 808 drum machine instrument.
+// Boom808 v6 — barebones 808 drum machine instrument.
 // 8 channels, 16-step sequencer, one fixed embedded 808 kit (real TR-808
-// samples, Michael Fischer set, free). No sample switching in v5.
+// samples, Michael Fischer set, free). No sample switching in v6.
 // Per channel: volume + tilt EQ. PATTERN button: hover shows the preset
 // list, mouse wheel steps through the presets — clicking never changes
 // the pattern. FREEZE locks all sequencer steps + CLEAR + pattern
@@ -16,6 +16,14 @@
 // updates every section that uses that slot — no delete + re-drag.
 // FREEZE blocks UI slot changes, but MIDI slot triggers still switch,
 // so an arrangement keeps playing while edits stay protected.
+// v6 — QUANTIZED START: PLAY arms the pattern and waits for the next
+// beat from Studio One. The DAW playhead gives ppqPosition (quarter
+// notes). PLAY on a beat starts at once; PLAY off a beat waits for
+// ceil(ppq), then starts step 1. PLAY while Studio One stops arms
+// until Studio One plays, then waits for the next beat. No playhead
+// (standalone test) starts at once. The PLAY button shows WAIT while
+// it waits. Once the pattern starts it runs on the internal clock
+// at the DAW BPM, as in v5.
 
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_audio_utils/juce_audio_utils.h>
@@ -146,6 +154,9 @@ public:
         samplesToNextStep = 0.0;
         currentStep = 0;
         wasPlaying = false;
+        pendingStart = false;
+        waitingForBeat = false;
+        waitingFlag.store (false);
     }
 
     void releaseResources() override {}
@@ -160,7 +171,7 @@ public:
     bool hasEditor() const override { return true; }
     juce::AudioProcessorEditor* createEditor() override;
 
-    const juce::String getName() const override { return "Boom808 v5"; }
+    const juce::String getName() const override { return "Boom808 v6"; }
     bool acceptsMidi() const override { return true; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
@@ -238,6 +249,13 @@ public:
     double getBpmValue() const
     {
         return bpmParam != nullptr ? (double) bpmParam->load() : 140.0;
+    }
+
+    // v6: true while PLAY waits for the next DAW beat (editor shows WAIT).
+    bool isWaitingForBeat() const { return waitingFlag.load(); }
+    bool getPlayingState() const
+    {
+        return playingParam != nullptr && playingParam->load() > 0.5f;
     }
 
     bool isChannelMuted (int ch) const
@@ -374,6 +392,47 @@ private:
     double samplesToNextStep = 0.0;
     int currentStep = 0;
     bool wasPlaying = false;
+
+    // v6 quantized start: PLAY arms, then the pattern starts on the
+    // next DAW beat. pendingStart = PLAY on, DAW stopped, wait for
+    // the transport. waitingForBeat = DAW playing, count down to the
+    // next whole beat (waitTargetBeat, in ppq quarter notes).
+    bool pendingStart = false;
+    bool waitingForBeat = false;
+    double waitTargetBeat = 0.0;
+    double samplesUntilBeat = 0.0;
+    std::atomic<bool> waitingFlag { false };
+
+    // Start step 1 at once: step 0 sounds now, step 1 follows after
+    // one 16th. Shared by the immediate-start path and the moment
+    // a quantized wait expires.
+    void startPatternNow (double samplesPerStep)
+    {
+        currentStep = 0;
+        samplesToNextStep = samplesPerStep;
+        pendingStart = false;
+        waitingForBeat = false;
+        waitingFlag.store (false);
+        for (int ch = 0; ch < kNumChannels; ++ch)
+            if (pattern[ch][0] && muteParam[ch] != nullptr && ! muteParam[ch]->load())
+                triggerVoice (ch, 1.0f);
+    }
+
+    // Arm a quantized wait for the next whole beat after ppq.
+    // Returns true when the wait starts; false when ppq sits on a
+    // beat already (caller starts at once instead).
+    bool armWaitForNextBeat (double ppq, double bpm)
+    {
+        double nextBeat = std::ceil (ppq - 1e-4);
+        if (nextBeat <= ppq + 1e-4)
+            return false;
+        waitTargetBeat = nextBeat;
+        samplesUntilBeat = (nextBeat - ppq) * (60.0 / bpm) * sampleRateHz;
+        waitingForBeat = true;
+        pendingStart = false;
+        waitingFlag.store (true);
+        return true;
+    }
 
     float hpSnare = 0.0f, lpSnare = 0.0f;
     float hpClap = 0.0f, lpClap = 0.0f;
@@ -564,22 +623,63 @@ void Boom808Processor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
     }
 
     double bpm = bpmParam->load();
+    bool hasPlayhead = false, hostPlaying = false, hasPpq = false;
+    double ppq = 0.0;
     if (auto* ph = getPlayHead())
+    {
         if (auto pos = ph->getPosition())
+        {
+            hasPlayhead = true;
+            hostPlaying = pos->getIsPlaying();
             if (auto b = pos->getBpm())
                 bpm = *b;
+            if (auto p = pos->getPpqPosition())
+            {
+                hasPpq = true;
+                ppq = *p;
+            }
+        }
+    }
 
     const double samplesPerStep = (60.0 / bpm / 4.0) * sampleRateHz;
     const float master = masterParam->load();
     const bool playing = playingParam->load() > 0.5f;
 
-    if (playing && ! wasPlaying)
+    if (! playing)
     {
-        currentStep = 0;
-        samplesToNextStep = samplesPerStep;
-        for (int ch = 0; ch < kNumChannels; ++ch)
-            if (pattern[ch][0] && ! muteParam[ch]->load())
-                triggerVoice (ch, 1.0f);
+        pendingStart = false;
+        waitingForBeat = false;
+        waitingFlag.store (false);
+    }
+    else if (! wasPlaying)
+    {
+        // PLAY just pressed: start at once only on a beat, or with
+        // no DAW clock. Otherwise wait for the next whole beat.
+        if (! hasPlayhead || ! hasPpq)
+            startPatternNow (samplesPerStep);
+        else if (! hostPlaying)
+        {
+            pendingStart = true;
+            waitingForBeat = false;
+            waitingFlag.store (true);
+        }
+        else if (! armWaitForNextBeat (ppq, bpm))
+            startPatternNow (samplesPerStep);
+    }
+    else if (pendingStart)
+    {
+        // PLAY pressed while Studio One stopped: wait for transport,
+        // then wait for the next beat.
+        if (! hasPlayhead || ! hasPpq)
+            startPatternNow (samplesPerStep);
+        else if (hostPlaying && ! armWaitForNextBeat (ppq, bpm))
+            startPatternNow (samplesPerStep);
+    }
+    else if (waitingForBeat && hasPlayhead && ! hostPlaying)
+    {
+        // Studio One stopped mid-wait: arm again, wait for transport.
+        waitingForBeat = false;
+        pendingStart = true;
     }
     wasPlaying = playing;
 
@@ -600,14 +700,24 @@ void Boom808Processor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
     {
         if (playing)
         {
-            if (--samplesToNextStep <= 0.0)
+            if (waitingForBeat)
             {
-                samplesToNextStep += samplesPerStep;
-                currentStep = (currentStep + 1) % kNumSteps;
-                for (int ch = 0; ch < kNumChannels; ++ch)
-                    if (pattern[ch][currentStep] && ! muteParam[ch]->load())
-                        triggerVoice (ch, 1.0f);
+                // Count down to the next DAW beat, then start step 1.
+                if (--samplesUntilBeat <= 0.0)
+                    startPatternNow (samplesPerStep);
             }
+            else if (! pendingStart)
+            {
+                if (--samplesToNextStep <= 0.0)
+                {
+                    samplesToNextStep += samplesPerStep;
+                    currentStep = (currentStep + 1) % kNumSteps;
+                    for (int ch = 0; ch < kNumChannels; ++ch)
+                        if (pattern[ch][currentStep] && ! muteParam[ch]->load())
+                            triggerVoice (ch, 1.0f);
+                }
+            }
+            // pendingStart: PLAY is armed, Studio One stopped — silent.
         }
 
         float out = 0.0f;
@@ -1016,10 +1126,17 @@ public:
 
     // MIDI trigger notes switch slots on the audio thread, where the
     // editor cannot be told directly — poll the current slot instead.
+    // v6: also poll the quantized-start wait, so PLAY reads WAIT
+    // while the pattern waits for the next DAW beat.
     void timerCallback() override
     {
         if (processor.getCurrentSlot() != lastSeenSlot)
             refreshSteps();
+
+        juce::String want = processor.isWaitingForBeat() ? "WAIT"
+            : processor.getPlayingState() ? "STOP" : "PLAY";
+        if (playButton.getButtonText() != want)
+            playButton.setButtonText (want);
     }
 
     void updatePatternButton (int ch)
