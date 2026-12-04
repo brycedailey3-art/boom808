@@ -16,9 +16,9 @@ jobs:
         run: Get-ChildItem -Recurse artifact | Select-Object FullName, Length
       - name: Build trapbox-v9.zip
         run: |
-          if (-not (Test-Path 'artifact\Trapbox v9.vst3')) { throw 'Trapbox v9.vst3 folder missing from artifact' }
-          Copy-Item 'Install Trapbox.bat' 'artifact\Install Trapbox.bat'
-          Compress-Archive -Path 'artifact\*' -DestinationPath trapbox-v9.zip
+          New-Item -ItemType Directory -Path 'Trapbox v9.vst3' | Out-Null
+          Move-Item -Path 'artifact\*' -Destination 'Trapbox v9.vst3'
+          Compress-Archive -Path 'Trapbox v9.vst3','Install Trapbox.bat' -DestinationPath trapbox-v9.zip
           (Get-FileHash trapbox-v9.zip -Algorithm SHA256).Hash | Out-File -FilePath trapbox-v9.sha256 -NoNewline
           Get-Content trapbox-v9.sha256
           Add-Type -AssemblyName System.IO.Compression.FileSystem
