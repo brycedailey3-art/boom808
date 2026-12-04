@@ -1,0 +1,32 @@
+name: Package Trapbox v9 release zip
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download Windows VST3 artifact from run 47405687280
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download 47405687280 --name Trapbox-windows-latest --dir artifact
+      - name: List artifact contents
+        run: Get-ChildItem -Recurse artifact | Select-Object FullName, Length
+      - name: Build trapbox-v9.zip
+        run: |
+          if (-not (Test-Path 'artifact\Trapbox v9.vst3')) { throw 'Trapbox v9.vst3 folder missing from artifact' }
+          Copy-Item 'Install Trapbox.bat' 'artifact\Install Trapbox.bat'
+          Compress-Archive -Path 'artifact\*' -DestinationPath trapbox-v9.zip
+          (Get-FileHash trapbox-v9.zip -Algorithm SHA256).Hash | Out-File -FilePath trapbox-v9.sha256 -NoNewline
+          Get-Content trapbox-v9.sha256
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::OpenRead("$PWD\trapbox-v9.zip").Entries | Select-Object FullName, Length
+      - name: Upload trapbox-v9.zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: trapbox-v9
+          path: |
+            trapbox-v9.zip
+            trapbox-v9.sha256
