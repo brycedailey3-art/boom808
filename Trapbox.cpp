@@ -1,18 +1,18 @@
-// Trapbox v8 — barebones 808 drum machine instrument.
-// 8 channels, 16-step sequencer, one fixed embedded 808 kit (real TR-808
-// samples, Michael Fischer set, free). Per channel: volume + tilt EQ.
-// PATTERN button: hover shows the preset list, mouse wheel steps through
-// the presets — clicking never changes the pattern. FREEZE locks all
-// sequencer steps + CLEAR + pattern changes, so a good pattern survives
-// accidents. All patterns start blank. MIDI notes C1..G1 (36..43)
-// trigger the 8 sounds. "MIDI DRAG" button drags the current pattern
-// out as a .mid file.
-// v5 — GLOBAL SLOTS: 4 slots (A-D), each stores all 8 channels.
-// Live workflow: keep Boom808 live in Studio One and edit steps in the
+// Trapbox v9 — barebones 808 drum machine instrument, consolidated
+// with Boom808 Slots: the slot-triggered model wins, with full
+// Trapbox function. 8 channels, 16-step sequencer, one fixed embedded
+// 808 kit (real TR-808 samples, Michael Fischer set, free). Per
+// channel: volume. PATTERN button: hover shows the preset list, mouse
+// wheel steps through the presets — clicking never changes the
+// pattern. FREEZE locks all sequencer steps + CLEAR + preset changes,
+// so a good pattern survives accidents. All patterns start blank.
+// "MIDI DRAG" drags the current pattern out as a .mid file.
+// v5 — GLOBAL SLOTS: 6 slots (A-F), each stores all 8 channels.
+// Live workflow: keep Trapbox live in Studio One and edit steps in the
 // plugin while the song plays; drag MIDI only at the end, once the
-// pattern is final. MIDI notes 24..27 (C1..D#1 in JUCE numbering)
-// select slots A..D, so a trigger note on the Studio One timeline
-// switches the whole kit pattern for a section. One edit to a slot
+// pattern is final. A slot note on the Studio One timeline picks the
+// slot and starts its pattern looping from step 1 at the next SYNC
+// boundary. A note while stopped turns PLAY on. One edit to a slot
 // updates every section that uses that slot — no delete + re-drag.
 // FREEZE blocks UI slot changes, but MIDI slot triggers still switch,
 // so an arrangement keeps playing while edits stay protected.
@@ -28,16 +28,13 @@
 // length — Beat, 1 Bar (default), 2 Bars, 4 Bars. A bar is 4 quarter
 // notes (4/4). PLAY waits for the next boundary of that length, then
 // starts step 1 on the downbeat. PAUSE FIX: when Studio One pauses
-// or stops, Boom808 stops at once — the voices cut, the output goes
+// or stops, Trapbox stops at once — the voices cut, the output goes
 // silent, the step freezes. On resume it picks up at the step that
 // matches the DAW playhead (step = floor(ppq * 4) % 16, next step at
 // the next 16th boundary), so it stays in sync. No playhead still
 // runs on the internal clock, as before.
 // v7 — DROPDOWN CLICK + CUSTOM PRESETS: clicking a row in the preset
-// dropdown selects it. Right-click the PATTERN button saves the live
-// pattern as Custom 1, Custom 2, in order (max 8 per channel).
-// Right-click a custom row in the dropdown deletes it. Customs save
-// in the session.
+// dropdown selects it. Customs save in the session.
 // v8 — TRAPBOX: renamed from Boom808. Same plugin ID, so Studio One
 // sessions keep working. 9 outputs (Mix + one per drum), a per-drum
 // output picker, per-step velocity (wheel + fill bar), dropdown rows
@@ -48,6 +45,14 @@
 // the drum name (kick, snare...) to pick which stored sample that
 // channel plays, or the built-in kit sound. Samples save in the
 // session as WAV data.
+// v9 — CONSOLIDATED + FIXES: Slots model wins — no single-drum MIDI
+// notes; slot notes queue and start at the next SYNC boundary from
+// step 1. Slots are A-F by pitch class, any octave. Right-click
+// PATTERN opens a menu ("Save current pattern") instead of saving at
+// once. Each custom row has a trash icon (grey, red on hover) to
+// delete it. The dropdown locks to the channel that opened it:
+// moving inside it never changes the channel, only a hover on a
+// different PATTERN button re-targets it.
 
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_audio_utils/juce_audio_utils.h>
@@ -61,13 +66,28 @@
 
 static constexpr int kNumChannels = 8;
 static constexpr int kNumSteps = 16;
-static constexpr int kNumSlots = 4;
+static constexpr int kNumSlots = 6;
 // v7 Samples tab: 16 stored samples per channel, 30 seconds max each
 // (longer files are cut to 30 s on load, never rejected).
 static constexpr int kMaxSamplesPerChannel = 16;
 static constexpr double kMaxSampleSeconds = 30.0;
-static constexpr int kSlotTriggerBase = 24; // MIDI 24..27 select slots A..D
-static const char* kSlotNames[kNumSlots] = { "A", "B", "C", "D" };
+// v9: slots by pitch class, in any octave. Any A key = slot A, any B
+// key = slot B, any C = slot C, any D = slot D, any E = slot E, any
+// F = slot F. G keys and all sharps/flats do nothing.
+static int slotForPitchClass (int note)
+{
+    switch (note % 12)
+    {
+        case 9:  return 0; // A
+        case 11: return 1; // B
+        case 0:  return 2; // C
+        case 2:  return 3; // D
+        case 4:  return 4; // E
+        case 5:  return 5; // F
+        default: return -1;
+    }
+}
+static const char* kSlotNames[kNumSlots] = { "A", "B", "C", "D", "E", "F" };
 static const char* kChannelNames[kNumChannels] =
     { "Kick", "Snare", "Clap", "Hat C", "Hat O", "Tom", "Rim", "Crash" };
 // v8: the output list, named the way Studio One numbers its outputs
@@ -220,7 +240,7 @@ public:
             delete r.first;
     }
 
-    void prepareToPlay (double sampleRate, int samplesPerBlock) override
+    void prepareToPlay (double sampleRate, int /*samplesPerBlock*/) override
     {
         sampleRateHz = sampleRate;
         loadSamples();
@@ -238,6 +258,7 @@ public:
 
         samplesToNextStep = 0.0;
         currentStep = 0;
+        pendingSlot = -1;
         wasPlaying = false;
         pendingStart = false;
         waitingForBeat = false;
@@ -278,7 +299,7 @@ public:
     bool hasEditor() const override { return true; }
     juce::AudioProcessorEditor* createEditor() override;
 
-    const juce::String getName() const override { return "Trapbox v8"; }
+    const juce::String getName() const override { return "Trapbox v9"; }
     bool acceptsMidi() const override { return true; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
@@ -453,6 +474,22 @@ public:
     void stepSlot (int dir)
     {
         selectSlot ((currentSlot + dir + kNumSlots) % kNumSlots);
+    }
+
+    // v9 (Slots model): a MIDI note triggers a slot — it picks the slot
+    // and starts its pattern looping from step 1 at the next SYNC
+    // boundary. A note while stopped also turns PLAY on. The switch
+    // itself happens in startPatternNow, so every path (PLAY press,
+    // armed start, wait expiry, pause resume) uses the same code.
+    void triggerSlot (int s)
+    {
+        if (s < 0 || s >= kNumSlots) return;
+        pendingSlot = s;
+        if (playingParam == nullptr || playingParam->load() < 0.5f)
+        {
+            if (auto* p = apvts.getParameter ("playing"))
+                p->setValueNotifyingHost (1.0f);
+        }
     }
 
     int getCurrentSlot() const { return currentSlot; }
@@ -811,6 +848,10 @@ private:
     bool waitingForBeat = false;
     bool transportFrozen = false;
     bool wasHostPlaying = false;
+    // v9 (Slots model): a slot note queued by triggerSlot, applied in
+    // startPatternNow (or on pause resume), so the new slot starts
+    // at step 1. -1 = none queued.
+    int pendingSlot = -1;
     double waitTargetBeat = 0.0;
     double samplesUntilBeat = 0.0;
     std::atomic<bool> waitingFlag { false };
@@ -820,6 +861,13 @@ private:
     // a quantized wait expires.
     void startPatternNow (double samplesPerStep)
     {
+        // v9: a queued slot note switches the slot here, so the new
+        // pattern starts at step 1.
+        if (pendingSlot >= 0)
+        {
+            selectSlot (pendingSlot);
+            pendingSlot = -1;
+        }
         currentStep = 0;
         samplesToNextStep = samplesPerStep;
         pendingStart = false;
@@ -868,6 +916,12 @@ private:
     // 16th boundary without retriggering it.
     void resyncToPlayhead (double ppq, double bpm)
     {
+        // v9: a slot note queued during the pause switches here.
+        if (pendingSlot >= 0)
+        {
+            selectSlot (pendingSlot);
+            pendingSlot = -1;
+        }
         double steps = ppq * 4.0;
         double fl = std::floor (steps + 1e-4);
         int step = (int) fl % kNumSteps;
@@ -1084,14 +1138,16 @@ void TrapboxProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
         if (msg.isNoteOn())
         {
             int note = msg.getNoteNumber();
-            // v5: MIDI 24..27 select global slots A..D. These notes never
-            // trigger a drum sound, and they switch slots even when the
-            // editor is frozen, so a Studio One arrangement keeps working
-            // while step edits stay protected.
-            if (note >= kSlotTriggerBase && note < kSlotTriggerBase + kNumSlots)
-                selectSlot (note - kSlotTriggerBase);
-            else if (note >= 36 && note <= 43)
-                triggerVoice (note - 36, msg.getFloatVelocity());
+            // v9: slots by pitch class, any octave. Any A key = slot A,
+            // B = slot B, C = slot C, D = slot D, E = slot E, F = slot F.
+            // G keys and all sharps/flats do nothing. No single-drum
+            // MIDI notes exist in this version: the drums sound only as
+            // part of the sequence. Slot notes switch even when the
+            // editor is frozen, so an arrangement keeps working while
+            // step edits stay protected.
+            int slot = slotForPitchClass (note);
+            if (slot >= 0)
+                triggerSlot (slot);
         }
     }
 
@@ -1178,6 +1234,15 @@ void TrapboxProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
         for (int ch = 0; ch < kNumChannels; ++ch)
             voices[ch].active = false;
         transportFrozen = true;
+    }
+    else if (pendingSlot >= 0 && ! waitingForBeat)
+    {
+        // v9: a slot note arrived while running — wait for the
+        // next SYNC boundary, then start that slot at step 1.
+        if (! hasPlayhead || ! hasPpq)
+            startPatternNow (samplesPerStep);
+        else if (hostPlaying && ! armWaitForNextBoundary (ppq, bpm))
+            startPatternNow (samplesPerStep);
     }
     wasPlaying = playing;
     wasHostPlaying = hostPlaying;
@@ -1271,7 +1336,7 @@ void TrapboxProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
             }
             // pendingStart: PLAY is armed, Studio One stopped — silent.
             // transportFrozen: Studio One paused — step frozen, silent.
-            // (Live MIDI hits still sound: voices keep rendering below.)
+            // (Voices keep rendering below, even while the step is frozen.)
         }
 
         // v8: each drum goes to its picked bus. The Mix bus (0) sums
@@ -1319,7 +1384,7 @@ void TrapboxProcessor::getStateInformation (juce::MemoryBlock& destData)
         pat->setAttribute ("ch" + juce::String (ch), row);
     }
     xml->addChildElement (pat);
-    // v5: all four global slots + the current slot.
+    // v9: all six global slots + the current slot.
     auto* slots = new juce::XmlElement ("SLOTS");
     slots->setAttribute ("current", currentSlot);
     for (int sl = 0; sl < kNumSlots; ++sl)
@@ -1451,14 +1516,15 @@ public:
 
 // PATTERN button: clicking never changes the pattern. The mouse wheel
 // steps through the presets, and hovering shows the preset list.
-// v7: right-click saves the live pattern as a custom preset.
+// v9: right-click opens a menu — "Save current pattern" saves as the
+// next Custom number. Right-click never saves on its own.
 class PatternButton : public juce::TextButton
 {
 public:
     std::function<void (int)> onWheel;      // +1 = next preset, -1 = previous
     std::function<void()> onHoverEnter;
     std::function<void()> onHoverExit;
-    std::function<void()> onRightClick;     // v7: save as Custom N
+    std::function<void()> onRightClick;     // v9: opens the save menu
 
     void mouseDown (const juce::MouseEvent& e) override
     {
@@ -1490,18 +1556,78 @@ public:
     }
 };
 
+// v9: trash icon for a custom preset row. Grey by default, red on
+// hover, click deletes that preset. Built-in rows never show one.
+class TrashButton : public juce::TextButton
+{
+public:
+    std::function<void()> onTrashClick;
+
+    TrashButton()
+    {
+        setTooltip ("Delete this custom pattern");
+    }
+
+    void mouseEnter (const juce::MouseEvent& e) override
+    {
+        TextButton::mouseEnter (e);
+        hovering = true;
+        repaint();
+    }
+
+    void mouseExit (const juce::MouseEvent& e) override
+    {
+        TextButton::mouseExit (e);
+        hovering = false;
+        repaint();
+    }
+
+    void paintButton (juce::Graphics& g, bool, bool) override
+    {
+        // Lid, handle and body of a trash can; two slats cut out.
+        g.setColour (hovering ? juce::Colour (0xFFE74C3C)
+                              : juce::Colour (0xFF888888));
+        g.fillRect (7, 1, 4, 2);   // handle
+        g.fillRect (3, 3, 12, 2);  // lid
+        g.fillRect (4, 6, 10, 10); // body
+        g.setColour (juce::Colour (0xFF2A2A2A));
+        g.fillRect (7, 8, 1, 6);
+        g.fillRect (10, 8, 1, 6);
+    }
+
+    void clicked() override
+    {
+        if (onTrashClick != nullptr)
+            onTrashClick();
+    }
+
+private:
+    bool hovering = false;
+};
+
 // Hover list: the presets for one channel (Blank + 3 named + customs).
 // v7: CLICK a row to select it — the old list ignored clicks, so
 // hovering showed the presets but none of them could be picked.
-// Right-click a custom row to delete it (built-ins never delete).
-// The wheel still steps through the presets, the highlight follows.
+// v9: each custom row has a trash icon (grey, red on hover) to delete
+// it — built-in rows never show one. The wheel still steps through
+// the presets, the highlight follows.
 class PatternListPopup : public juce::Component
 {
 public:
     std::function<void (int)> onWheel;
     std::function<void()> onHoverExit;
     std::function<void (int)> onSelectRow;  // v7: click selects the preset
-    std::function<void (int)> onDeleteRow;  // v7: right-click deletes a custom
+    std::function<void (int)> onDeleteRow;  // v9: trash icon deletes a custom
+
+    int getHoverRow() const { return hoverRow; }
+    juce::String getRowText (int i) const
+    {
+        return (i >= 0 && i < numRows) ? rows[i].getText() : juce::String();
+    }
+    bool isTrashVisible (int i) const
+    {
+        return showTrash && i >= 4 && i < numRows;
+    }
 
     PatternListPopup()
     {
@@ -1513,19 +1639,28 @@ public:
             // which works out the row from the mouse position.
             rows[i].setInterceptsMouseClicks (false, false);
             addAndMakeVisible (rows[i]);
+            trash[i].onTrashClick = [this, i]
+            {
+                if (onDeleteRow != nullptr)
+                    onDeleteRow (i);
+            };
+            addAndMakeVisible (trash[i]);
+            trash[i].setVisible (false);
         }
     }
 
     // v8: the row under the mouse lights up as you move through the
     // list. The current row stays orange; the hovered row is grey.
-    void showFor (int ch, int current, const juce::StringArray& names)
+    void showFor (int /*ch*/, int current, const juce::StringArray& names, bool withTrash)
     {
         currentRow = current;
         hoverRow = -1;
+        showTrash = withTrash;
         numRows = juce::jlimit (1, kMaxRows, names.size());
         for (int i = 0; i < kMaxRows; ++i)
         {
             rows[i].setVisible (i < numRows);
+            trash[i].setVisible (showTrash && i >= 4 && i < numRows);
             if (i >= numRows)
                 continue;
             rows[i].setText (names[i], juce::dontSendNotification);
@@ -1574,8 +1709,12 @@ public:
 
     void resized() override
     {
+        int labelW = showTrash ? getWidth() - 32 : getWidth() - 8;
         for (int i = 0; i < numRows; ++i)
-            rows[i].setBounds (4, 4 + i * 20, getWidth() - 8, 20);
+        {
+            rows[i].setBounds (4, 4 + i * 20, labelW, 20);
+            trash[i].setBounds (getWidth() - 26, 4 + i * 20 + 1, 18, 18);
+        }
     }
 
     void mouseDown (const juce::MouseEvent& e) override
@@ -1583,10 +1722,8 @@ public:
         int idx = (e.y - 4) / 20;
         if (idx < 0 || idx >= numRows)
             return;
-        if ((e.mods.isRightButtonDown() || e.mods.isPopupMenu())
-            && onDeleteRow != nullptr)
-            onDeleteRow (idx);
-        else if (onSelectRow != nullptr)
+        // v9: click selects. Delete is the trash icon, not right-click.
+        if (onSelectRow != nullptr)
             onSelectRow (idx);
     }
 
@@ -1607,6 +1744,8 @@ public:
 private:
     static constexpr int kMaxRows = 4 + kMaxCustomPresets; // Blank + 3 + customs
     std::array<juce::Label, kMaxRows> rows;
+    std::array<TrashButton, kMaxRows> trash;
+    bool showTrash = false;
     int numRows = 4;
     int currentRow = 0;
     int hoverRow = -1;
@@ -1643,6 +1782,21 @@ public:
     std::function<void (int)> onVelocityWheel; // +1 / -1 notch
     int stepIndex = 0;
     float velocity = 1.0f;
+    bool hovering = false;
+
+    void mouseEnter (const juce::MouseEvent& e) override
+    {
+        TextButton::mouseEnter (e);
+        hovering = true;
+        repaint();
+    }
+
+    void mouseExit (const juce::MouseEvent& e) override
+    {
+        TextButton::mouseExit (e);
+        hovering = false;
+        repaint();
+    }
 
     void setVelocity (float v)
     {
@@ -1660,7 +1814,12 @@ public:
     {
         auto bounds = getLocalBounds();
         bool downbeat = (stepIndex % 4 == 0);
-        g.setColour (downbeat ? juce::Colour (0xFF3A3A3A) : juce::Colour (0xFF242424));
+        // v9: the step under the mouse lights up, so the hovered
+        // setting always shows.
+        auto base = downbeat ? juce::Colour (0xFF3A3A3A) : juce::Colour (0xFF242424);
+        if (hovering)
+            base = base.brighter (0.4f);
+        g.setColour (base);
         g.fillRect (bounds);
         if (getToggleState())
         {
@@ -1724,18 +1883,18 @@ public:
         samplesTabButton.onClick = [this] { showPage (true); };
         addAndMakeVisible (samplesTabButton);
 
-        // v5 global slots: one slot stores the full kit. Click a slot to
-        // select it for editing, wheel steps through slots, MIDI 24..27
-        // select slots A..D from the Studio One timeline.
+        // v9 global slots: one slot stores the full kit. Click a slot to
+        // select it for editing, wheel steps through slots, any A-F key
+        // selects slots A-F from the Studio One timeline.
         slotLabel.setText ("SLOT", juce::dontSendNotification);
         slotLabel.setFont (juce::Font (11.0f).boldened());
         addAndMakeVisible (slotLabel);
         for (int sl = 0; sl < kNumSlots; ++sl)
         {
             slotButtons[sl].setButtonText (kSlotNames[sl]);
-            slotButtons[sl].setTooltip ("Slot: click to select, wheel to step, MIDI note "
-                                        + juce::String (kSlotTriggerBase + sl)
-                                        + " selects this slot from Studio One");
+            slotButtons[sl].setTooltip ("Slot: click to select, wheel to step, any "
+                                        + juce::String (kSlotNames[sl])
+                                        + " key selects this slot");
             slotButtons[sl].onClick = [this, sl]
             {
                 if (frozen) return;
@@ -1750,7 +1909,7 @@ public:
             };
             addAndMakeVisible (slotButtons[sl]);
         }
-        slotHint.setText ("MIDI 24-27 = A-D", juce::dontSendNotification);
+        slotHint.setText ("Any A-F key = slot", juce::dontSendNotification);
         slotHint.setFont (juce::Font (11.0f));
         addAndMakeVisible (slotHint);
 
@@ -1842,15 +2001,7 @@ public:
             };
             patternButtons[ch].onHoverEnter = [this, ch] { showPatternPopup (ch); };
             patternButtons[ch].onHoverExit = [this] { hidePatternPopupSoon(); };
-            patternButtons[ch].onRightClick = [this, ch]
-            {
-                if (frozen) return;
-                if (processor.saveCurrentPatternAsCustom (ch))
-                {
-                    refreshSteps();
-                    showPatternPopup (ch);
-                }
-            };
+            patternButtons[ch].onRightClick = [this, ch] { showSavePatternMenu (ch); };
             addAndMakeVisible (patternButtons[ch]);
 
             for (int s = 0; s < kNumSteps; ++s)
@@ -1947,9 +2098,9 @@ public:
         slotLabel.setBounds (10, 36, 40, 24);
         for (int sl = 0; sl < kNumSlots; ++sl)
             slotButtons[sl].setBounds (55 + sl * 36, 36, 32, 24);
-        slotHint.setBounds (205, 36, 120, 24);
-        syncLabel.setBounds (340, 36, 45, 24);
-        syncBox.setBounds (390, 36, 100, 24);
+        slotHint.setBounds (275, 36, 110, 24);
+        syncLabel.setBounds (395, 36, 45, 24);
+        syncBox.setBounds (445, 36, 100, 24);
 
         playButton.setBounds (10, 72, 90, 30);
         bpmSlider.setBounds (150, 72, 170, 30);
@@ -2025,7 +2176,7 @@ public:
     {
         patternButtons[ch].setButtonText (processor.getPresetName (ch));
         if (patternPopup.isVisible() && popupChannel == ch)
-            patternPopup.showFor (ch, processor.presetIndex[ch], getPresetNames (ch));
+            patternPopup.showFor (ch, processor.presetIndex[ch], getPresetNames (ch), true);
     }
 
     juce::StringArray getPresetNames (int ch) const
@@ -2061,6 +2212,17 @@ public:
 
     void showPatternPopup (int ch)
     {
+        // v9 hover lock: while the list is open for one channel, a hover
+        // on another PATTERN button never re-targets it. The list only
+        // re-targets once it has closed (hidePatternPopupSoon re-opens
+        // it for the button under the mouse). Moving inside the list
+        // never changes the channel.
+        if (patternPopup.isVisible())
+        {
+            if (popupChannel == ch)
+                patternPopup.showFor (ch, processor.presetIndex[ch], getPresetNames (ch), true);
+            return;
+        }
         popupChannel = ch;
         patternPopup.onWheel = [this, ch] (int dir)
         {
@@ -2073,8 +2235,44 @@ public:
         int height = 8 + processor.getPresetCount (ch) * 20;
         if (by + height > getHeight())
             by = patternButtons[ch].getY() - height - 2;
-        patternPopup.setBounds (bx, by, 120, height);
-        patternPopup.showFor (ch, processor.presetIndex[ch], getPresetNames (ch));
+        patternPopup.setBounds (bx, by, 150, height);
+        patternPopup.showFor (ch, processor.presetIndex[ch], getPresetNames (ch), true);
+    }
+
+    int getPopupChannel() const { return popupChannel; }
+    int getPopupHoverRow() const { return patternPopup.getHoverRow(); }
+    int getSamplePopupChannel() const { return samplePopupChannel; }
+
+    void closePatternPopup()
+    {
+        patternPopup.setVisible (false);
+        popupChannel = -1;
+    }
+
+    void closeSamplePopup()
+    {
+        samplePopup.setVisible (false);
+        samplePopupChannel = -1;
+    }
+
+    // v9: right-click PATTERN opens a menu. Only a click on "Save
+    // current pattern" saves, as the next Custom number (max 8).
+    void showSavePatternMenu (int ch)
+    {
+        if (frozen) return;
+        juce::PopupMenu menu;
+        menu.addItem (1, "Save current pattern");
+        juce::Component::SafePointer<TrapboxEditor> safe (this);
+        menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&patternButtons[ch]),
+            [safe, ch] (int result)
+            {
+                if (safe == nullptr || result != 1 || safe->frozen) return;
+                if (safe->processor.saveCurrentPatternAsCustom (ch))
+                {
+                    safe->refreshSteps();
+                    safe->showPatternPopup (ch);
+                }
+            });
     }
 
     // v7 pages: sequencer controls hide on the Samples page, sample
@@ -2139,6 +2337,15 @@ public:
 
     void showSamplePopup (int ch)
     {
+        // v9 hover lock, as for the preset list: while it is open for
+        // one channel, a hover on another drum name never re-targets it.
+        if (samplePopup.isVisible())
+        {
+            if (samplePopupChannel == ch)
+                samplePopup.showFor (ch, processor.getSampleRowForActive (ch),
+                                     processor.getSampleNames (ch), false);
+            return;
+        }
         samplePopupChannel = ch;
         samplePopup.onWheel = [this, ch] (int dir)
         {
@@ -2152,7 +2359,7 @@ public:
             by = labels[ch].getY() - height - 2;
         samplePopup.setBounds (bx, by, 140, height);
         samplePopup.showFor (ch, processor.getSampleRowForActive (ch),
-                             processor.getSampleNames (ch));
+                             processor.getSampleNames (ch), false);
     }
 
     void hideSamplePopupSoon()
@@ -2167,12 +2374,41 @@ public:
                 return;
             bool overButton = safe->labels[ch].isMouseOver (true);
             bool overPopup = safe->samplePopup.isMouseOver (true);
-            if (! overButton && ! overPopup)
+            if (overButton || overPopup)
+                return;
+            // Closed: re-target at once if the mouse landed on another
+            // drum name button.
+            safe->closeSamplePopup();
+            for (int i = 0; i < kNumChannels; ++i)
             {
-                safe->samplePopup.setVisible (false);
-                safe->samplePopupChannel = -1;
+                if (safe->labels[i].isMouseOver (true))
+                {
+                    safe->showSamplePopup (i);
+                    break;
+                }
             }
         });
+    }
+
+    // The hide timer's decision, with the hover state passed in so it
+    // can be tested without a real mouse: overButton = the mouse is
+    // over the button that opened the list, overPopup = over the open
+    // list, overOther = the channel of another PATTERN button under the
+    // mouse, or -1 when there is none.
+    void hidePatternPopupCheck (bool overButton, bool overPopup, int overOther)
+    {
+        if (! patternPopup.isVisible())
+            return;
+        if (popupChannel < 0)
+            return;
+        if (overButton || overPopup)
+            return;
+        // Closed: re-target at once if the mouse landed on another
+        // PATTERN button. Moving inside the list never reaches here,
+        // so the channel only changes on a real button hover.
+        closePatternPopup();
+        if (overOther >= 0)
+            showPatternPopup (overOther);
     }
 
     // Hide only once the mouse has left both the button and the list,
@@ -2187,13 +2423,18 @@ public:
             int ch = safe->popupChannel;
             if (ch < 0)
                 return;
-            bool overButton = safe->patternButtons[ch].isMouseOver (true);
-            bool overPopup = safe->patternPopup.isMouseOver (true);
-            if (! overButton && ! overPopup)
+            int overOther = -1;
+            for (int i = 0; i < kNumChannels; ++i)
             {
-                safe->patternPopup.setVisible (false);
-                safe->popupChannel = -1;
+                if (safe->patternButtons[i].isMouseOver (true))
+                {
+                    overOther = i;
+                    break;
+                }
             }
+            safe->hidePatternPopupCheck (
+                safe->patternButtons[ch].isMouseOver (true),
+                safe->patternPopup.isMouseOver (true), overOther);
         });
     }
 
