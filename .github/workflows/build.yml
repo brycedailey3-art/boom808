@@ -14,5 +14,5 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Boom808-windows-latest
-          path: build/Boom808_artefacts/Release/VST3/Boom808 v7.vst3
+          name: Trapbox-windows-latest
+          path: build/Trapbox_artefacts/Release/VST3/Trapbox v8.vst3
