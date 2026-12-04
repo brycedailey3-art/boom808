@@ -1,0 +1,24 @@
+name: Create Trapbox v9 release
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download trapbox-v9 artifact from run 47408234630
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download 47408234630 --name trapbox-v9 --dir pkg
+      - name: Verify sha256 of trapbox-v9.zip
+        run: |
+          $expected = (Get-Content pkg\trapbox-v9.sha256 -Raw).Trim()
+          $actual = (Get-FileHash pkg\trapbox-v9.zip -Algorithm SHA256).Hash
+          if ($actual -ne $expected) { throw "sha256 mismatch: $actual vs $expected" }
+          $actual
+      - name: Create release v9
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create v9 --title "Trapbox v9" --notes "Trapbox v9: Slots consolidation, 6 pitch-class slots, hover lock, save menu, trash icon, no EQ." pkg\trapbox-v9.zip
