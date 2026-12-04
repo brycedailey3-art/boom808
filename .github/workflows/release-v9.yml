@@ -21,4 +21,5 @@ jobs:
       - name: Create release v9
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create v9 --title "Trapbox v9" --notes "Trapbox v9: Slots consolidation, 6 pitch-class slots, hover lock, save menu, trash icon, no EQ." pkg\trapbox-v9.zip
+        run: |
+          gh release create v9 --title "Trapbox v9" --notes "Trapbox v9: Slots consolidation, 6 pitch-class slots, hover lock, save menu, trash icon, no EQ." pkg\trapbox-v9.zip
