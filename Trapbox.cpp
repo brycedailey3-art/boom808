@@ -1,4 +1,4 @@
-// Trapbox v9 — barebones 808 drum machine instrument, consolidated
+// Trapbox v10 — barebones 808 drum machine instrument, consolidated
 // with Boom808 Slots: the slot-triggered model wins, with full
 // Trapbox function. 8 channels, 16-step sequencer, one fixed embedded
 // 808 kit (real TR-808 samples, Michael Fischer set, free). Per
@@ -45,6 +45,11 @@
 // the drum name (kick, snare...) to pick which stored sample that
 // channel plays, or the built-in kit sound. Samples save in the
 // session as WAV data.
+// v10 — DEBUG PASS, no new features: step velocity is honoured on
+// every trigger path (the pattern-start hit and the pause-resume hit
+// used to fire at full velocity whatever the wheel said). The
+// right-click save menu greys out "Save current pattern" at the
+// 8-custom cap and says why, instead of silently doing nothing.
 // v9 — CONSOLIDATED + FIXES: Slots model wins — no single-drum MIDI
 // notes; slot notes queue and start at the next SYNC boundary from
 // step 1. Slots are A-F by pitch class, any octave. Right-click
@@ -299,7 +304,7 @@ public:
     bool hasEditor() const override { return true; }
     juce::AudioProcessorEditor* createEditor() override;
 
-    const juce::String getName() const override { return "Trapbox v9"; }
+    const juce::String getName() const override { return "Trapbox v10"; }
     bool acceptsMidi() const override { return true; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
@@ -876,7 +881,7 @@ private:
         waitingFlag.store (false);
         for (int ch = 0; ch < kNumChannels; ++ch)
             if (pattern[ch][0] && muteParam[ch] != nullptr && ! muteParam[ch]->load())
-                triggerVoice (ch, 1.0f);
+                triggerVoice (ch, getStepVelocity (ch, 0));
     }
 
     // v7: SYNC spacing in quarter notes — Beat 1, 1 Bar 4, 2 Bars 8,
@@ -939,7 +944,7 @@ private:
             for (int ch = 0; ch < kNumChannels; ++ch)
                 if (pattern[ch][currentStep] && muteParam[ch] != nullptr
                     && ! muteParam[ch]->load())
-                    triggerVoice (ch, 1.0f);
+                    triggerVoice (ch, getStepVelocity (ch, currentStep));
         }
         else
         {
@@ -2257,11 +2262,15 @@ public:
 
     // v9: right-click PATTERN opens a menu. Only a click on "Save
     // current pattern" saves, as the next Custom number (max 8).
+    // v10: at the cap of 8 the item is greyed out and says why,
+    // instead of silently doing nothing on the click.
     void showSavePatternMenu (int ch)
     {
         if (frozen) return;
         juce::PopupMenu menu;
-        menu.addItem (1, "Save current pattern");
+        bool atCap = processor.getPresetCount (ch) >= 4 + kMaxCustomPresets;
+        menu.addItem (1, atCap ? "Save current pattern (8 saved — delete one first)"
+                               : "Save current pattern", ! atCap);
         juce::Component::SafePointer<TrapboxEditor> safe (this);
         menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&patternButtons[ch]),
             [safe, ch] (int result)
