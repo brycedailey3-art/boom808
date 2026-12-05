@@ -1,4 +1,4 @@
-// Trapbox v9 harness: a fake DAW playhead drives the processor
+// Trapbox v10 harness: a fake DAW playhead drives the processor
 // through processBlock, and the tests listen to the output to prove the
 // behaviours: quantized start boundaries, pause freeze + resume resync,
 // custom presets, the Samples tab (load, 30 s cut, pick, preview,
@@ -179,13 +179,25 @@ static void testCustomPresets()
     check (proc.getPresetRowName (0, 4) == "Custom 2", "customs: Custom 2 keeps its name");
     proc.deleteCustomPreset (0, 1); // built-ins never delete
     check (proc.getPresetCount (0) == 5, "customs: built-in delete is a no-op");
+    // The cap: 8 customs max. Save up to the cap, the 9th save fails.
+    {
+        int before = (int) proc.customPatterns[0].size();
+        while ((int) proc.customPatterns[0].size() < kMaxCustomPresets)
+            check (proc.saveCurrentPatternAsCustom (0), "customs: save up to the cap");
+        check (proc.getPresetCount (0) == 4 + kMaxCustomPresets,
+               "customs: 8 customs is the cap");
+        check (! proc.saveCurrentPatternAsCustom (0),
+               "customs: 9th save fails at the cap");
+        (void) before;
+    }
     // State round-trip: save state, load into a fresh processor.
     juce::MemoryBlock state;
     proc.getStateInformation (state);
     TrapboxProcessor proc2;
     proc2.prepareToPlay (kSr, kBlock);
     proc2.setStateInformation (state.getData(), (int) state.getSize());
-    check (proc2.getPresetCount (0) == 5, "customs: survive a session reload");
+    check (proc2.getPresetCount (0) == 4 + kMaxCustomPresets,
+           "customs: survive a session reload");
     check (proc2.getPresetRowName (0, 4) == "Custom 2", "customs: name survives reload");
     proc2.selectPreset (0, 4);
     check (proc2.pattern[0][0] && proc2.pattern[0][4]
@@ -363,7 +375,7 @@ static int testEditor()
         check (runs == 6, "editor: 6 slot buttons A-F in the top row");
     }
     check (nonBg > 50000, "editor: renders grid, buttons and SYNC box");
-    juce::File out ("/home/hatch/workspace/boom808/test/proof-ui-v9.png");
+    juce::File out ("/home/hatch/workspace/boom808/test/proof-ui-v10.png");
     juce::PNGImageFormat png;
     if (auto stream = out.createOutputStream())
         png.writeImageToStream (img, *stream);
@@ -386,7 +398,7 @@ static int testEditor()
                     ++nonBg2;
         std::printf ("  editor popup: non-background pixels %d (was %d)\n", nonBg2, nonBg);
         check (nonBg2 > nonBg, "editor: preset dropdown renders on hover");
-        juce::File out2 ("/home/hatch/workspace/boom808/test/proof-popup-v9.png");
+        juce::File out2 ("/home/hatch/workspace/boom808/test/proof-popup-v10.png");
         if (auto stream = out2.createOutputStream())
             png.writeImageToStream (img2, *stream);
         // v7 Samples page: load a sample, switch tabs, render again —
@@ -407,7 +419,7 @@ static int testEditor()
                     ++nonBg3;
         std::printf ("  editor samples page: non-background pixels %d\n", nonBg3);
         check (nonBg3 > 50000, "editor: samples page renders the box grid");
-        juce::File out3 ("/home/hatch/workspace/boom808/test/proof-samples-v9.png");
+        juce::File out3 ("/home/hatch/workspace/boom808/test/proof-samples-v10.png");
         if (auto stream = out3.createOutputStream())
             png.writeImageToStream (img3, *stream);
         // v7 sample picker: click the kick name, the list must draw.
@@ -501,7 +513,7 @@ static std::array<float, 9> renderMultiOut (TrapboxProcessor& proc, FakePlayHead
 static void testV9Basics()
 {
     TrapboxProcessor proc;
-    check (proc.getName() == "Trapbox v9", "v9: name is Trapbox v9");
+    check (proc.getName() == "Trapbox v10", "v10: name is Trapbox v10");
     check (proc.apvts.getParameter ("eq0") == nullptr, "v9: EQ param is gone");
     check (proc.apvts.getParameter ("out0") != nullptr, "v9: out param exists");
     check (proc.getBusCount (false) == 9, "v9: 9 output buses");
@@ -983,6 +995,168 @@ static int testEditorV9()
 }
 
 
+// ---- v10 regression: the step rate follows the DAW BPM from the
+// playhead, not the BPM knob. Hat C on every step (short sound, clean
+// onsets): at 100 BPM one 16th is 6615 samples, at 140 BPM it is 4725.
+static void testBpmFollowsDaw (double dawBpm, double wantStepSamples)
+{
+    TrapboxProcessor proc;
+    FakePlayHead ph;
+    proc.setPlayHead (&ph);
+    proc.prepareToPlay (kSr, kBlock);
+    for (int s = 0; s < 16; ++s)
+        proc.setStep (3, s, true); // Hat C on every step
+    proc.apvts.getParameter ("quant")->setValueNotifyingHost (0.0f); // Beat
+    proc.apvts.getParameter ("bpm")->setValueNotifyingHost ((140.0f - 60.0f) / 140.0f);
+    proc.apvts.getParameter ("playing")->setValueNotifyingHost (1.0f);
+    double ppq = 0.0;
+    std::vector<int64_t> onsets;
+    float prev = 0.0f;
+    int64_t total = 0;
+    for (int b = 0; b < 300 && onsets.size() < 3; ++b)
+    {
+        ph.info.setPpqPosition (ppq);
+        ph.info.setBpm (dawBpm);
+        ph.info.setIsPlaying (true);
+        juce::AudioBuffer<float> buf (2, kBlock);
+        buf.clear();
+        juce::MidiBuffer midi;
+        proc.processBlock (buf, midi);
+        for (int s = 0; s < kBlock; ++s)
+        {
+            float v = std::abs (buf.getSample (0, s));
+            // Noisy hat waveform crosses near zero inside one hit, so
+            // re-arm on level alone would double-fire: hold off 2000
+            // samples (well under one step) after each onset instead.
+            if (prev <= 0.15f && v > 0.15f
+                && (onsets.empty() || total + s - onsets.back() > 2000))
+                onsets.push_back (total + s);
+            prev = v;
+        }
+        total += kBlock;
+        ppq += (kBlock / kSr) * (dawBpm / 60.0);
+    }
+    double spacing = onsets.size() >= 2
+        ? (double) (onsets[1] - onsets[0]) : -1.0;
+    std::printf ("  bpm %.0f: step spacing %.0f samples (want %.0f)\n",
+                 dawBpm, spacing, wantStepSamples);
+    check (spacing > 0.0 && std::abs (spacing - wantStepSamples) < 700.0,
+           "bpm: step rate follows the DAW BPM, not the knob");
+}
+
+// ---- v10 regression: the pattern-start trigger and the pause-resume
+// resync must honour the step velocity, not always fire at 1.0.
+// (startPatternNow / resyncToPlayhead used to pass a hardcoded 1.0f,
+// so a quiet step 0 hit full volume on every start and resume. The
+// old velocity test never caught it: it measured the peak over 250
+// blocks of an already-running pattern, where the sequencer path
+// already used the right velocity.)
+static float probeFirstHitPeak (float vel, int blocks);
+static float probeResumeHitPeak (float vel);
+
+static int testVelocityStart()
+{
+    float fullStart = probeFirstHitPeak (1.0f, 3);
+    float halfStart = probeFirstHitPeak (0.5f, 3);
+    std::printf ("  velocity start: full %.3f half %.3f\n", fullStart, halfStart);
+    check (fullStart > 0.15f, "velocity start: full step-0 hit sounds");
+    check (halfStart > 0.05f && halfStart < fullStart * 0.7f,
+           "velocity start: quiet step 0 stays quiet on pattern start");
+    float fullResume = probeResumeHitPeak (1.0f);
+    float halfResume = probeResumeHitPeak (0.5f);
+    std::printf ("  velocity resume: full %.3f half %.3f\n", fullResume, halfResume);
+    check (fullResume > 0.15f, "velocity resume: full step sounds on resume");
+    check (halfResume > 0.05f && halfResume < fullResume * 0.7f,
+           "velocity resume: quiet step stays quiet on pause resume");
+
+    // MIDI drag leaves muted channels out of the file.
+    {
+        TrapboxProcessor proc;
+        proc.setStep (0, 0, true);
+        proc.setStep (1, 0, true);
+        proc.apvts.getParameter ("mute1")->setValueNotifyingHost (1.0f);
+        auto file = proc.buildPatternMidiFile();
+        auto* track = file.getTrack (0);
+        bool hasKick = false, hasSnare = false;
+        for (int i = 0; i < track->getNumEvents(); ++i)
+        {
+            auto msg = track->getEventPointer (i)->message;
+            if (msg.isNoteOn() && msg.getNoteNumber() == 36) hasKick = true;
+            if (msg.isNoteOn() && msg.getNoteNumber() == 37) hasSnare = true;
+        }
+        check (hasKick, "midi drag: unmuted kick is in the file");
+        check (! hasSnare, "midi drag: muted snare is left out");
+    }
+    return failures;
+}
+
+static float probeFirstHitPeak (float vel, int blocks)
+{
+    TrapboxProcessor proc;
+    FakePlayHead ph;
+    proc.setPlayHead (&ph);
+    proc.prepareToPlay (kSr, kBlock);
+    proc.setStep (0, 0, true);
+    proc.setStepVelocity (0, 0, vel);
+    proc.apvts.getParameter ("quant")->setValueNotifyingHost (0.0f);
+    proc.apvts.getParameter ("playing")->setValueNotifyingHost (1.0f);
+    double ppq = 0.0;
+    float peak = 0.0f;
+    for (int i = 0; i < blocks; ++i)
+    {
+        ph.info.setPpqPosition (ppq);
+        ph.info.setBpm (kBpm);
+        ph.info.setIsPlaying (true);
+        juce::AudioBuffer<float> buf (2, kBlock);
+        buf.clear();
+        juce::MidiBuffer midi;
+        proc.processBlock (buf, midi);
+        for (int s = 0; s < kBlock; ++s)
+            peak = std::max (peak, std::abs (buf.getSample (0, s)));
+        ppq += kPpqPerBlock;
+    }
+    return peak;
+}
+
+static float probeResumeHitPeak (float vel)
+{
+    TrapboxProcessor proc;
+    FakePlayHead ph;
+    proc.setPlayHead (&ph);
+    proc.prepareToPlay (kSr, kBlock);
+    proc.clearPattern();
+    proc.setStep (0, 5, true);
+    proc.setStepVelocity (0, 5, vel);
+    proc.apvts.getParameter ("quant")->setValueNotifyingHost (0.0f);
+    proc.apvts.getParameter ("playing")->setValueNotifyingHost (1.0f);
+    double ppq = 8.0;
+    bool hostPlaying = true;
+    auto block = [&]() -> float
+    {
+        ph.info.setPpqPosition (ppq);
+        ph.info.setBpm (kBpm);
+        ph.info.setIsPlaying (hostPlaying);
+        juce::AudioBuffer<float> buf (2, kBlock);
+        buf.clear();
+        juce::MidiBuffer midi;
+        proc.processBlock (buf, midi);
+        float peak = 0.0f;
+        for (int s = 0; s < kBlock; ++s)
+            peak = std::max (peak, std::abs (buf.getSample (0, s)));
+        if (hostPlaying)
+            ppq += kPpqPerBlock;
+        return peak;
+    };
+    while (ppq < 9.25)
+        block();
+    ppq = 9.25;
+    hostPlaying = false;
+    for (int i = 0; i < 10; ++i)
+        block();
+    hostPlaying = true;
+    return block(); // first resume block: step 5 retriggers here
+}
+
 int main (int argc, char** argv)
 {
     // No "hover" mode: a real mouse never reaches JUCE components
@@ -1021,6 +1195,9 @@ int main (int argc, char** argv)
     testPitchClassSlots();
     testMultiOut();
     testVelocity();
+    testVelocityStart();
+    testBpmFollowsDaw (100.0, (60.0 / 100.0 / 4.0) * kSr);
+    testBpmFollowsDaw (140.0, (60.0 / 140.0 / 4.0) * kSr);
 
     std::printf (failures == 0 ? "ALL AUDIO TESTS PASSED\n" : "%d TEST(S) FAILED\n", failures);
     return failures == 0 ? 0 : 1;
