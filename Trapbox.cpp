@@ -1,4 +1,4 @@
-// Trapbox v10 — barebones 808 drum machine instrument, consolidated
+// Trapbox v12 — barebones 808 drum machine instrument, consolidated
 // with Boom808 Slots: the slot-triggered model wins, with full
 // Trapbox function. 8 channels, 16-step sequencer, one fixed embedded
 // 808 kit (real TR-808 samples, Michael Fischer set, free). Per
@@ -6,7 +6,7 @@
 // wheel steps through the presets — clicking never changes the
 // pattern. FREEZE locks all sequencer steps + CLEAR + preset changes,
 // so a good pattern survives accidents. All patterns start blank.
-// "MIDI DRAG" drags the current pattern out as a .mid file.
+// "MIDI DRAG" drags all six slots out as a .mid file, one bar each.
 // v5 — GLOBAL SLOTS: 6 slots (A-F), each stores all 8 channels.
 // Live workflow: keep Trapbox live in Studio One and edit steps in the
 // plugin while the song plays; drag MIDI only at the end, once the
@@ -50,6 +50,28 @@
 // used to fire at full velocity whatever the wheel said). The
 // right-click save menu greys out "Save current pattern" at the
 // 8-custom cap and says why, instead of silently doing nothing.
+// v12 — 808 MELODY LANE + CLICK MODEL + MIX FX: right-click a step
+// opens the step menu (Split), never deletes. A docked 808 piano-roll
+// strip sits under the drum grid (shows on startup, collapses with an
+// arrow): 16 steps, scale-only rows, pitch per step, two handles per
+// note (left = start + dive, right = duration + glide, Studio One
+// overlap style), drag-box select, Shift+Up/Down octave shift, Drag
+// 808 MIDI export with pitch bend, note menu with Pitch/Octave/Dive/
+// minimal ADSR. Channel reorder drag handles. Mix FX side panel
+// (per-part EQ + comp, master bypass, shows each part's bus). The 808
+// lane is mono, plays its own synthesized 808 bass (not the kick
+// sample), and routes to Mix.
+// v11 — MIDI GATE + SAFETY: a slot note gates its pattern (note-off
+// stops it, or falls back to the most recently pressed held note).
+// Multi-file sample drop fills slots in order. A slot switch queued
+// before Stop never fires on the next Play. Deletes ask first: the
+// sample box and the preset trash icon open a small Delete menu at
+// the mouse (right-click never deletes on its own); right-click a
+// step deletes just that step; CLEAR arms (SURE?) and needs a second
+// click within 3 s. Mute cuts a ringing voice at once. MIDI drag
+// exports all 6 slots, one bar each. Velocity is a glass — a rim
+// around each step box, the orange fill rising with the velocity —
+// and locks to 10% steps (0, 10, 20 ... 100), wheel 10% a notch.
 // v9 — CONSOLIDATED + FIXES: Slots model wins — no single-drum MIDI
 // notes; slot notes queue and start at the next SYNC boundary from
 // step 1. Slots are A-F by pitch class, any octave. Right-click
@@ -128,6 +150,74 @@ static const char* kPresetNames[kNumChannels][3] =
     { "Downbeat", "Half", "Four" },       // Crash
 };
 
+// v12 808 lane: one note per step. Pitch is a MIDI note number;
+// the lane is mono (a new note cuts the last) and plays its own
+// synthesized 808 bass, pitched per step — never the kick sample.
+struct Note808
+{
+    bool on = false;
+    int midi = 36;              // C2
+    bool offScale = false;      // Shift-disabled step: chromatic, any semitone
+    float lengthSteps = 1.0f;   // duration handle: <1 cut short, 1 rings to
+                                // the next note, >1 extends (max 5 steps)
+    int dive = 0;               // dive semitones -12..+12 (left handle, up/down)
+    float diveTimeMs = 30.0f;   // dive time (note menu field)
+    float attack = 0.005f;      // seconds
+    float decay = 0.25f;        // seconds
+    float sustain = 0.8f;       // 0..1
+    float release = 0.08f;      // seconds
+    float startTrim = 0.0f;     // 0..0.9 fraction of the step (left handle)
+    int split = 0;              // same values as the drum split:
+                                // 0 whole, 1 = 32nd, 2 = 1/8 trip,
+                                // 3 = 1/16 trip (see splitPartCount)
+};
+
+// v12 scale: type 0 = major, 1 = natural minor. Root is a pitch
+// class 0..11 (0 = C). In major/minor the gap between two scale
+// notes is never more than a whole step, so at most one chromatic
+// note sits between two scale rows — an out-of-key note lives in
+// that gap, at its exact pitch height, in a different colour.
+static const int kScaleIntervals[2][7] =
+    { { 0, 2, 4, 5, 7, 9, 11 }, { 0, 2, 3, 5, 7, 8, 10 } };
+
+static bool noteInScale (int midi, int root, int type)
+{
+    int pc = ((midi - root) % 12 + 12) % 12;
+    for (int i = 0; i < 7; ++i)
+        if (kScaleIntervals[type][i] == pc)
+            return true;
+    return false;
+}
+
+// Nearest scale note to a MIDI note; ties go up.
+static int snapNoteToScale (int midi, int root, int type)
+{
+    if (noteInScale (midi, root, type)) return midi;
+    for (int d = 1; d <= 6; ++d)
+    {
+        if (noteInScale (midi + d, root, type)) return midi + d;
+        if (noteInScale (midi - d, root, type)) return midi - d;
+    }
+    return midi;
+}
+
+static juce::String midiNoteName (int midi)
+{
+    static const char* names[12] =
+        { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" };
+    int pc = ((midi % 12) + 12) % 12;
+    int oct = midi / 12 - 1;
+    return juce::String (names[pc]) + juce::String (oct);
+}
+
+// v12 step split values: 0 = 1/16 (whole step), 1 = 32nd (2 parts),
+// 2 = 1/8 triplet (3 parts), 3 = 1/16 triplet (3 parts). Triplet
+// splits divide the step into 3 equal parts.
+static int splitPartCount (int split)
+{
+    return split == 0 ? 1 : (split == 1 ? 2 : 3);
+}
+
 // v7 custom presets: one saved pattern per entry, auto-named Custom N.
 // `number` never reuses a deleted number, so names stay unique.
 struct CustomPreset
@@ -189,6 +279,56 @@ struct DrumVoice
     }
 };
 
+// v12 808 voice: one mono synthesized 808 bass (sine + a touch of 2nd
+// harmonic), pitched per step. A new note cuts the last. Glide ramps
+// the frequency; the dive starts the note sharp and settles to the
+// note pitch. ADSR is per note.
+struct Voice808
+{
+    bool active = false;
+    double phase = 0.0;
+    double freq = 0.0;              // current frequency
+    double noteFreq = 0.0;          // the note's own frequency
+    double glideStartFreq = 0.0;
+    double glideTargetFreq = 0.0;
+    double glideRemaining = 0.0;    // samples left in the glide
+    double glideTotal = 1.0;
+    double diveStartFreq = 0.0;     // frequency at trigger (pitch + dive)
+    double diveRemaining = 0.0;     // samples left in the dive
+    double diveTotal = 1.0;
+    double t = 0.0;                 // seconds since trigger
+    double env = 0.0;
+    int envStage = 0;               // 0 attack, 1 decay, 2 sustain, 3 release
+    double samplesSinceTrigger = 0.0;
+    double endAtSamples = -1.0;     // samples until the note ends (-1 = until next note)
+    float attack = 0.005f, decay = 0.25f, sustain = 0.8f, release = 0.08f;
+    int curMidi = 36;
+    float velocity = 1.0f;
+    double releaseEnv = 0.0;
+};
+
+// v12 pending triggers: a step can fire sub-notes (splits, start trim)
+// at offsets inside the step. The step advance queues them; the
+// per-sample loop fires them when their countdown reaches zero.
+struct Pending808
+{
+    bool active = false;
+    double samplesLeft = 0.0;
+    Note808 note;
+    int step = 0;
+    bool glide = false;
+    double glideSamples = 0.0;
+    int glideFromMidi = 36;
+};
+
+struct PendingDrum
+{
+    bool active = false;
+    double samplesLeft = 0.0;
+    int ch = 0;
+    float vel = 1.0f;
+};
+
 class TrapboxEditor;
 
 class TrapboxProcessor : public juce::AudioProcessor
@@ -214,12 +354,17 @@ public:
         masterParam = apvts.getRawParameterValue ("master");
         playingParam = apvts.getRawParameterValue ("playing");
         quantParam = apvts.getRawParameterValue ("quant");
+        fxBypassParam = apvts.getRawParameterValue ("fxbypass");
 
         for (int ch = 0; ch < kNumChannels; ++ch)
         {
             volParam[ch] = apvts.getRawParameterValue ("vol" + juce::String (ch));
             muteParam[ch] = apvts.getRawParameterValue ("mute" + juce::String (ch));
             outParam[ch] = apvts.getRawParameterValue ("out" + juce::String (ch));
+            fxLpParam[ch] = apvts.getRawParameterValue ("fxlp" + juce::String (ch));
+            fxHpParam[ch] = apvts.getRawParameterValue ("fxhp" + juce::String (ch));
+            fxThrParam[ch] = apvts.getRawParameterValue ("fxthr" + juce::String (ch));
+            fxRatParam[ch] = apvts.getRawParameterValue ("fxrat" + juce::String (ch));
             // v7: atomics start empty — std::atomic leaves its value
             // uninitialised, so set every slot by hand. -1 = built-in kit.
             activeSample[ch].store (-1);
@@ -304,7 +449,7 @@ public:
     bool hasEditor() const override { return true; }
     juce::AudioProcessorEditor* createEditor() override;
 
-    const juce::String getName() const override { return "Trapbox v10"; }
+    const juce::String getName() const override { return "Trapbox v12"; }
     bool acceptsMidi() const override { return true; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
@@ -330,19 +475,29 @@ public:
         }
     }
 
-    // v8: wheel on a step changes its velocity (5% a notch, 5%..100%).
+    // v11: velocity locks to 10% steps only: 0.0, 0.1, ... 1.0. The
+    // snap lives here so every path (wheel, load, drag) agrees. Ties
+    // round up: 0.05 becomes 0.1, 0.95 becomes 1.0.
+    static float snapVelocity (float v)
+    {
+        return juce::jlimit (0.0f, 1.0f, std::round (v * 10.0f) / 10.0f);
+    }
+
+    // v11: wheel on a step changes its velocity (10% a notch, 0%..100%).
     void setStepVelocity (int ch, int step, float v)
     {
         if (ch >= 0 && ch < kNumChannels && step >= 0 && step < kNumSteps)
-            velocity[ch][step] = juce::jlimit (0.05f, 1.0f, v);
+            velocity[ch][step] = snapVelocity (v);
     }
 
+    // v11: returns the stored value as-is, including 0.0 for a 0%
+    // step. The constructor starts every velocity at 1.0, so a 0.0
+    // here only ever means "scrolled to 0%", never "never set".
     float getStepVelocity (int ch, int step) const
     {
         if (ch < 0 || ch >= kNumChannels || step < 0 || step >= kNumSteps)
             return 1.0f;
-        float v = velocity[ch][step];
-        return v > 0.0f ? v : 1.0f;
+        return juce::jlimit (0.0f, 1.0f, velocity[ch][step]);
     }
 
     // Velocity rows save as comma-separated values, 2 decimals.
@@ -357,15 +512,15 @@ public:
         return out;
     }
 
+    // v11: every loaded value snaps to the 10% grid, so no
+    // in-between value survives a session load. Old files hold
+    // 2-decimal values (0.05..1.0); they round to the nearest step.
     static void velocitiesFromString (const juce::String& in, float v[kNumSteps])
     {
         juce::StringArray parts;
         parts.addTokens (in, ",", "");
         for (int s = 0; s < kNumSteps && s < parts.size(); ++s)
-        {
-            float f = parts[s].getFloatValue();
-            v[s] = (f > 0.0f) ? juce::jlimit (0.05f, 1.0f, f) : 1.0f;
-        }
+            v[s] = snapVelocity (parts[s].getFloatValue());
     }
 
     void clearPattern()
@@ -462,18 +617,26 @@ public:
             {
                 slotPatterns[currentSlot][ch][st] = pattern[ch][st];
                 slotVelocities[currentSlot][ch][st] = getStepVelocity (ch, st);
+                slotDrumSplit[currentSlot][ch][st] = drumSplit[ch][st];
             }
+        // v12: the 808 lane saves with the slot, like the drums.
+        for (int st = 0; st < kNumSteps; ++st)
+            slot808[currentSlot][st] = note808[st];
         currentSlot = s;
         for (int ch = 0; ch < kNumChannels; ++ch)
         {
             for (int st = 0; st < kNumSteps; ++st)
             {
                 pattern[ch][st] = slotPatterns[s][ch][st];
-                velocity[ch][st] = slotVelocities[s][ch][st] > 0.0f
-                    ? slotVelocities[s][ch][st] : 1.0f;
+                // v11: copy the velocity as-is — a stored 0.0 is a 0%
+                // step, not an unset one.
+                velocity[ch][st] = slotVelocities[s][ch][st];
+                drumSplit[ch][st] = slotDrumSplit[s][ch][st];
             }
             presetIndex[ch] = 0; // a slot pattern is custom, not a preset
         }
+        for (int st = 0; st < kNumSteps; ++st)
+            note808[st] = slot808[s][st];
     }
 
     void stepSlot (int dir)
@@ -497,6 +660,57 @@ public:
         }
     }
 
+    // v11 MIDI gate: push a slot onto the hold stack, moving it to
+    // the top if it is already held (two keys of one pitch class
+    // count as one hold for that slot).
+    void pushHeldSlot (int s)
+    {
+        for (int i = 0; i < numHeldSlots; ++i)
+        {
+            if (heldSlots[i] == s)
+            {
+                for (int j = i; j + 1 < numHeldSlots; ++j)
+                    heldSlots[j] = heldSlots[j + 1];
+                --numHeldSlots;
+                break;
+            }
+        }
+        if (numHeldSlots < kNumSlots)
+            heldSlots[numHeldSlots++] = s;
+    }
+
+    // v11 MIDI gate: release a slot. A switch queued for this slot
+    // never starts. Nothing held: stop, same as the Stop button.
+    // Something still held: fall back to the most recently pressed
+    // held note. A release for a slot that is neither playing nor
+    // pending does nothing.
+    void releaseHeldSlot (int s)
+    {
+        int at = -1;
+        for (int i = 0; i < numHeldSlots; ++i)
+        {
+            if (heldSlots[i] == s) { at = i; break; }
+        }
+        if (at < 0) return;
+        for (int i = at; i + 1 < numHeldSlots; ++i)
+            heldSlots[i] = heldSlots[i + 1];
+        --numHeldSlots;
+        if (pendingSlot == s)
+            pendingSlot = -1;
+        if (numHeldSlots == 0)
+        {
+            if (playingParam != nullptr && playingParam->load() > 0.5f)
+                if (auto* p = apvts.getParameter ("playing"))
+                    p->setValueNotifyingHost (0.0f);
+        }
+        else
+        {
+            int top = heldSlots[numHeldSlots - 1];
+            if (top != currentSlot)
+                triggerSlot (top);
+        }
+    }
+
     int getCurrentSlot() const { return currentSlot; }
 
     void applyPreset (int ch)
@@ -508,8 +722,9 @@ public:
                 for (int s = 0; s < kNumSteps; ++s)
                 {
                     pattern[ch][s] = customPatterns[ch][ci].steps[s];
-                    velocity[ch][s] = customPatterns[ch][ci].velocities[s] > 0.0f
-                        ? customPatterns[ch][ci].velocities[s] : 1.0f;
+                    // v11: copy the velocity as-is — a stored 0.0 is a
+                    // 0% step, not an unset one.
+                    velocity[ch][s] = customPatterns[ch][ci].velocities[s];
                 }
             return;
         }
@@ -552,6 +767,40 @@ public:
         reader->read (&s->buffer, 0, toRead, 0, true, true);
         retire (bank[ch][slot].exchange (s, std::memory_order_acq_rel));
         return true;
+    }
+
+    // v11: empty one stored-sample slot (right-click Delete). The old
+    // sample retires like a replaced one, so a voice still playing it
+    // finishes first. A channel that used the slot falls back to
+    // Built-in.
+    void clearSample (int ch, int slot)
+    {
+        if (ch < 0 || ch >= kNumChannels || slot < 0 || slot >= kMaxSamplesPerChannel)
+            return;
+        retire (bank[ch][slot].exchange (nullptr, std::memory_order_acq_rel));
+        if (activeSample[ch].load() == slot)
+            activeSample[ch].store (-1);
+    }
+
+    // v11: drop N files on one slot: they fill slots in order from
+    // that slot (drop 10 snares on slot 1, slots 1-10 fill). Files
+    // that do not load are skipped, and the next file takes their
+    // place. Stops at slot 16. Returns how many files loaded.
+    int loadSamplesIntoSlots (int ch, int firstSlot, const juce::StringArray& files)
+    {
+        if (ch < 0 || ch >= kNumChannels) return 0;
+        int target = firstSlot;
+        int loaded = 0;
+        for (auto& f : files)
+        {
+            if (target >= kMaxSamplesPerChannel) break;
+            if (loadSampleFromFile (ch, target, juce::File (f)))
+            {
+                ++target;
+                ++loaded;
+            }
+        }
+        return loaded;
     }
 
     // Pick the sound a channel plays: -1 = built-in kit, else a slot.
@@ -687,9 +936,12 @@ public:
             && muteParam[ch] != nullptr && muteParam[ch]->load() > 0.5f;
     }
 
-    // Build a 1-bar MIDI file from the live pattern. 16 steps = 16th notes,
-    // notes 36..43 (C1..G1), velocity 100, ~90% step length. Muted channels
-    // are left out. Tempo comes from the BPM parameter.
+    // v11: build a 6-bar MIDI file, one bar per slot in order A-F.
+    // 16 steps = 16th notes, notes 36..43 (C1..G1), velocity from
+    // the step velocity, ~90% step length. Muted channels are left
+    // out. Tempo comes from the BPM parameter. The current slot
+    // exports the live pattern (its stored copy only updates on a
+    // slot switch); the other slots export their stored patterns.
     juce::MidiFile buildPatternMidiFile() const
     {
         juce::MidiMessageSequence seq;
@@ -700,18 +952,35 @@ public:
         const int ticksPerQuarter = 960;
         const int ticksPerStep = ticksPerQuarter / 4;
         const int noteLength = (int) (ticksPerStep * 0.9);
+        const int ticksPerBar = kNumSteps * ticksPerStep;
 
-        for (int ch = 0; ch < kNumChannels; ++ch)
+        for (int sl = 0; sl < kNumSlots; ++sl)
         {
-            if (isChannelMuted (ch)) continue;
-            for (int s = 0; s < kNumSteps; ++s)
+            double barStart = (double) (sl * ticksPerBar);
+            for (int ch = 0; ch < kNumChannels; ++ch)
             {
-                if (! pattern[ch][s]) continue;
-                double on = (double) (s * ticksPerStep);
-                auto vel = (juce::uint8) juce::jlimit (1, 127,
-                    (int) std::round (getStepVelocity (ch, s) * 127.0f));
-                seq.addEvent (juce::MidiMessage::noteOn (1, 36 + ch, vel), on);
-                seq.addEvent (juce::MidiMessage::noteOff (1, 36 + ch), on + noteLength);
+                if (isChannelMuted (ch)) continue;
+                for (int s = 0; s < kNumSteps; ++s)
+                {
+                    bool on;
+                    float vel;
+                    if (sl == currentSlot)
+                    {
+                        on = pattern[ch][s];
+                        vel = getStepVelocity (ch, s);
+                    }
+                    else
+                    {
+                        on = slotPatterns[sl][ch][s];
+                        vel = slotVelocities[sl][ch][s];
+                    }
+                    if (! on) continue;
+                    double onTicks = barStart + (double) (s * ticksPerStep);
+                    auto v = (juce::uint8) juce::jlimit (1, 127,
+                        (int) std::round (vel * 127.0f));
+                    seq.addEvent (juce::MidiMessage::noteOn (1, 36 + ch, v), onTicks);
+                    seq.addEvent (juce::MidiMessage::noteOff (1, 36 + ch), onTicks + noteLength);
+                }
             }
         }
         seq.updateMatchedPairs();
@@ -726,8 +995,110 @@ public:
     {
         auto f = juce::File::getSpecialLocation (juce::File::tempDirectory)
                      .getChildFile ("trapbox-pattern.mid");
+        f.deleteFile(); // the stream appends if the file exists — start clean
         if (auto stream = f.createOutputStream())
             buildPatternMidiFile().writeTo (*stream);
+        return f;
+    }
+
+    // v12: the 808 lane as a one-bar MIDI file. Notes carry pitch; a
+    // glide writes pitch bend on the target note (it starts bent to
+    // the old pitch and ramps to its own pitch over the handle depth),
+    // with an RPN bend range of 12 semitones. The lane is mono, so
+    // bends never overlap. Only the live pattern exports (current slot).
+    juce::MidiFile build808MidiFile() const
+    {
+        juce::MidiFile file;
+        const int ticksPerQuarter = 960;
+        const int ticksPerStep = ticksPerQuarter / 4;
+        juce::MidiMessageSequence seq;
+        double bpm = getBpmValue();
+        if (bpm <= 0.0) bpm = 140.0;
+        seq.addEvent (juce::MidiMessage::tempoMetaEvent ((int) (60000000.0 / bpm)), 0.0);
+        // RPN 0,0 = pitch bend range, 12 semitones.
+        seq.addEvent (juce::MidiMessage::controllerEvent (1, 101, 0), 0.0);
+        seq.addEvent (juce::MidiMessage::controllerEvent (1, 100, 0), 0.0);
+        seq.addEvent (juce::MidiMessage::controllerEvent (1, 6, 12), 0.0);
+        seq.addEvent (juce::MidiMessage::controllerEvent (1, 38, 0), 0.0);
+        seq.addEvent (juce::MidiMessage::controllerEvent (1, 101, 127), 0.0);
+        seq.addEvent (juce::MidiMessage::controllerEvent (1, 100, 127), 0.0);
+
+        for (int s = 0; s < kNumSteps; ++s)
+        {
+            const Note808& n = note808[s];
+            if (! n.on) continue;
+            double onTicks = (double) (s * ticksPerStep);
+            // The previous note that glides into this one (if any):
+            // the nearest earlier note whose handle reaches this step.
+            int prev = -1;
+            double glideTicks = 0.0;
+            for (int p = s - 1; p >= 0; --p)
+            {
+                if (! note808[p].on) continue;
+                if ((double) p + (double) note808[p].lengthSteps > (double) s)
+                {
+                    prev = p;
+                    glideTicks = ((double) p + (double) note808[p].lengthSteps
+                                  - (double) s) * (double) ticksPerStep;
+                }
+                break; // only the nearest earlier note can glide in
+            }
+            if (prev >= 0)
+            {
+                int semi = n.midi - note808[prev].midi;
+                int bend = juce::jlimit (-8192, 8191,
+                    (int) std::round ((double) -semi / 12.0 * 8192.0));
+                seq.addEvent (juce::MidiMessage::pitchWheel (1, 8192 + bend), onTicks);
+                seq.addEvent (juce::MidiMessage::pitchWheel (1, 8192),
+                              onTicks + juce::jmax (1.0, glideTicks));
+            }
+            // Dive: bend from (pitch + dive) down to the pitch over
+            // the dive time. A glide landing skips the dive (the pitch
+            // is already sliding).
+            if (prev < 0 && divesOn && n.dive != 0)
+            {
+                int bend = juce::jlimit (-8192, 8191,
+                    (int) std::round ((double) n.dive / 12.0 * 8192.0));
+                seq.addEvent (juce::MidiMessage::pitchWheel (1, 8192 + bend), onTicks);
+                double diveTicks = (double) n.diveTimeMs / 1000.0
+                    * (bpm / 60.0) * (double) ticksPerQuarter;
+                seq.addEvent (juce::MidiMessage::pitchWheel (1, 8192),
+                              onTicks + juce::jmax (1.0, diveTicks));
+            }
+            seq.addEvent (juce::MidiMessage::noteOn (1, n.midi, (juce::uint8) 100), onTicks);
+            // The note ends where the next note starts (mono), or at
+            // its length if no note follows in reach.
+            double offTicks = onTicks + (double) ticksPerStep * 0.9;
+            if (n.lengthSteps < 0.999f)
+            {
+                offTicks = onTicks + (double) ticksPerStep * (double) n.lengthSteps;
+            }
+            else
+            {
+                int next = -1;
+                for (int t = s + 1; t < kNumSteps; ++t)
+                    if (note808[t].on) { next = t; break; }
+                if (next >= 0
+                    && (double) next <= (double) s + (double) n.lengthSteps)
+                    offTicks = (double) (next * ticksPerStep);
+                else if (n.lengthSteps > 1.001f)
+                    offTicks = onTicks + (double) ticksPerStep * (double) n.lengthSteps;
+            }
+            seq.addEvent (juce::MidiMessage::noteOff (1, n.midi), offTicks);
+        }
+        seq.updateMatchedPairs();
+        file.setTicksPerQuarterNote (ticksPerQuarter);
+        file.addTrack (seq);
+        return file;
+    }
+
+    juce::File write808MidiFile() const
+    {
+        auto f = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                     .getChildFile ("trapbox-808.mid");
+        f.deleteFile(); // the stream appends if the file exists — start clean
+        if (auto stream = f.createOutputStream())
+            build808MidiFile().writeTo (*stream);
         return f;
     }
 
@@ -738,6 +1109,111 @@ public:
     float velocity[kNumChannels][kNumSteps] = {};
     float slotVelocities[kNumSlots][kNumChannels][kNumSteps] = {};
     int currentSlot = 0;
+
+    // ---- v12 808 lane (live view + one copy per slot, like patterns) ----
+    Note808 note808[kNumSteps] = {};
+    Note808 slot808[kNumSlots][kNumSteps] = {};
+    int scaleRoot = 0;      // 0 = C
+    int scaleType = 1;      // 0 major, 1 minor (default C minor)
+    int octaveView = 2;     // which octave the strip shows (MIDI 36..47 at 2)
+    bool divesOn = true;    // Dives toggle: off kills the dive (left handle trims only)
+    // v12 step splits (drums): 0 = 1/16 whole, 1 = 32nd, 2 = 1/8 trip,
+    // 3 = 1/16 trip. Lives with the pattern, one copy per slot.
+    int drumSplit[kNumChannels][kNumSteps] = {};
+    int slotDrumSplit[kNumSlots][kNumChannels][kNumSteps] = {};
+    // v12 channel reorder: display order only — the drum sound, MIDI
+    // note and bus stay with the channel.
+    int channelOrder[kNumChannels] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+
+    void set808Note (int step, const Note808& n)
+    {
+        if (step >= 0 && step < kNumSteps)
+            note808[step] = n;
+    }
+
+    const Note808& get808Note (int step) const
+    {
+        static Note808 empty;
+        if (step < 0 || step >= kNumSteps) return empty;
+        return note808[step];
+    }
+
+    void clear808Note (int step)
+    {
+        if (step >= 0 && step < kNumSteps)
+            note808[step] = Note808();
+    }
+
+    bool is808NoteInScale (int midi) const
+    {
+        return noteInScale (midi, scaleRoot, scaleType);
+    }
+
+    int snap808ToScale (int midi) const
+    {
+        return snapNoteToScale (midi, scaleRoot, scaleType);
+    }
+
+    bool note808InScale (int midi) const
+    {
+        return noteInScale (midi, scaleRoot, scaleType);
+    }
+
+    // The scale's semitone offsets from its root, low to high.
+    std::vector<int> get808ScaleIntervals() const
+    {
+        static const int major[7] = { 0, 2, 4, 5, 7, 9, 11 };
+        static const int minor[7] = { 0, 2, 3, 5, 7, 8, 10 };
+        const int* src = (scaleType == 0) ? major : minor;
+        return std::vector<int> (src, src + 7);
+    }
+
+    int get808ScaleRoot() const { return scaleRoot; }
+    int get808ScaleType() const { return scaleType; }
+    void set808Scale (int root, int type)
+    {
+        scaleRoot = juce::jlimit (0, 11, root);
+        scaleType = juce::jlimit (0, 1, type);
+    }
+
+    int get808OctaveView() const { return octaveView; }
+    void set808OctaveView (int v) { octaveView = juce::jlimit (0, 8, v); }
+
+    bool get808DivesOn() const { return divesOn; }
+    void set808DivesOn (bool on) { divesOn = on; }
+
+    juce::AudioProcessorValueTreeState& getApvts() { return apvts; }
+
+    bool getMixFxBypass() const { return isMixFxBypassed(); }
+    void setMixFxBypass (bool on)
+    {
+        if (auto* p = apvts.getParameter ("fxbypass"))
+            p->setValueNotifyingHost (on ? 1.0f : 0.0f);
+    }
+
+    void setDrumSplit (int ch, int step, int split)
+    {
+        if (ch >= 0 && ch < kNumChannels && step >= 0 && step < kNumSteps)
+            drumSplit[ch][step] = juce::jlimit (0, 3, split);
+    }
+
+    int getDrumSplit (int ch, int step) const
+    {
+        if (ch < 0 || ch >= kNumChannels || step < 0 || step >= kNumSteps)
+            return 0;
+        return drumSplit[ch][step];
+    }
+
+    // v12 Mix FX: the master bypass kills the per-part FX and the Mix
+    // tanh, so off means fully dry.
+    bool isMixFxBypassed() const
+    {
+        return fxBypassParam != nullptr && fxBypassParam->load() > 0.5f;
+    }
+
+    // v12: build the 808 lane as a one-bar MIDI file (notes with pitch,
+    // pitch bend for glides, RPN bend range 12 semitones). Defined
+    // inline above, so no second declaration here.
     int presetIndex[kNumChannels] = {};
     // v7 custom presets per channel + the next Custom N number.
     std::vector<CustomPreset> customPatterns[kNumChannels];
@@ -783,6 +1259,32 @@ private:
                 juce::String (kChannelNames[ch]) + " Out", outNames, ch + 1));
         }
 
+        // v12 Mix FX: per-part EQ (LP + HP cutoff) and comp (threshold
+        // + ratio), plus the master bypass. The names avoid "eq0" — the
+        // v9 test asserts that parameter is gone. Defaults are wide
+        // open / no comp, so a fresh session sounds like v11.
+        for (int ch = 0; ch < kNumChannels; ++ch)
+        {
+            layout.add (std::make_unique<juce::AudioParameterFloat> (
+                juce::ParameterID { "fxlp" + juce::String (ch), 1 },
+                juce::String (kChannelNames[ch]) + " LP",
+                juce::NormalisableRange<float> (200.0f, 18000.0f, 1.0f), 18000.0f));
+            layout.add (std::make_unique<juce::AudioParameterFloat> (
+                juce::ParameterID { "fxhp" + juce::String (ch), 1 },
+                juce::String (kChannelNames[ch]) + " HP",
+                juce::NormalisableRange<float> (20.0f, 1000.0f, 1.0f), 20.0f));
+            layout.add (std::make_unique<juce::AudioParameterFloat> (
+                juce::ParameterID { "fxthr" + juce::String (ch), 1 },
+                juce::String (kChannelNames[ch]) + " Thr",
+                juce::NormalisableRange<float> (-40.0f, 0.0f, 0.5f), 0.0f));
+            layout.add (std::make_unique<juce::AudioParameterFloat> (
+                juce::ParameterID { "fxrat" + juce::String (ch), 1 },
+                juce::String (kChannelNames[ch]) + " Ratio",
+                juce::NormalisableRange<float> (1.0f, 10.0f, 0.1f), 1.0f));
+        }
+        layout.add (std::make_unique<juce::AudioParameterBool> (
+            juce::ParameterID { "fxbypass", 1 }, "Mix FX Bypass", false));
+
         return layout;
     }
 
@@ -818,6 +1320,32 @@ private:
     std::atomic<float>* outParam[kNumChannels] = {};
 
     DrumVoice voices[kNumChannels];
+    // v12 808 lane: one mono voice, pending sub-note triggers, and
+    // the handle cover (in step units) that overrides split sub-notes.
+    Voice808 voice808;
+    Pending808 pending808[8];
+    PendingDrum pendingDrum[8];
+    double handleCoverUntilStep = -1.0;
+    // v12 Mix FX state per channel (filters + comp envelope).
+    float fxLpState[kNumChannels] = {};
+    float fxHpState[kNumChannels] = {};
+    float fxHpPrev[kNumChannels] = {};
+    float fxCompEnv[kNumChannels] = {};
+    std::atomic<float>* fxLpParam[kNumChannels] = {};
+    std::atomic<float>* fxHpParam[kNumChannels] = {};
+    std::atomic<float>* fxThrParam[kNumChannels] = {};
+    std::atomic<float>* fxRatParam[kNumChannels] = {};
+    std::atomic<float>* fxBypassParam = nullptr;
+
+    // v12: queue the triggers for one step (drums + 808, splits and
+    // start trim included). Called on every step advance, on pattern
+    // start, and on pause-resume resync.
+    void triggerStepNotes (int step, double samplesPerStep);
+    void trigger808Note (const Note808& n, int step, bool glide, double glideSamples,
+                         double samplesPerStep);
+    float render808();
+    float applyMixFx (int ch, float v, float lpCoef, float hpCoef,
+                      float thrDb, float ratio);
     // Embedded 808 kit (one fixed WAV per channel, BinaryData). Empty buffer
     // = sample missing -> renderVoice falls back to synthesis.
     std::array<juce::AudioBuffer<float>, kNumChannels> sampleBuffers;
@@ -857,6 +1385,14 @@ private:
     // startPatternNow (or on pause resume), so the new slot starts
     // at step 1. -1 = none queued.
     int pendingSlot = -1;
+    // v11: MIDI gate — slot notes held, in press order. The active
+    // slot follows the top of the stack; an empty stack stops the
+    // pattern. Only processBlock touches this (audio thread only).
+    int heldSlots[kNumSlots] = {};
+    int numHeldSlots = 0;
+    // v11: mute rising edge per channel, so mute cuts a ringing
+    // voice once, the moment it turns on.
+    bool wasMuted[kNumChannels] = {};
     double waitTargetBeat = 0.0;
     double samplesUntilBeat = 0.0;
     std::atomic<bool> waitingFlag { false };
@@ -879,9 +1415,12 @@ private:
         waitingForBeat = false;
         transportFrozen = false;
         waitingFlag.store (false);
-        for (int ch = 0; ch < kNumChannels; ++ch)
-            if (pattern[ch][0] && muteParam[ch] != nullptr && ! muteParam[ch]->load())
-                triggerVoice (ch, getStepVelocity (ch, 0));
+        // v12: a fresh start clears the 808 handle cover and any
+        // queued split / trim triggers from the old run.
+        handleCoverUntilStep = -1.0;
+        for (auto& p : pendingDrum) p.active = false;
+        for (auto& p : pending808) p.active = false;
+        triggerStepNotes (0, samplesPerStep);
     }
 
     // v7: SYNC spacing in quarter notes — Beat 1, 1 Bar 4, 2 Bars 8,
@@ -941,10 +1480,7 @@ private:
         if (frac < 1e-3)
         {
             samplesToNextStep = samplesPerStep;
-            for (int ch = 0; ch < kNumChannels; ++ch)
-                if (pattern[ch][currentStep] && muteParam[ch] != nullptr
-                    && ! muteParam[ch]->load())
-                    triggerVoice (ch, getStepVelocity (ch, currentStep));
+            triggerStepNotes (currentStep, samplesPerStep);
         }
         else
         {
@@ -1131,6 +1667,244 @@ void TrapboxProcessor::loadSamples()
     }
 }
 
+// ---- v12 808 lane + splits ----
+
+static double midiToFreq (int midi)
+{
+    return 440.0 * std::pow (2.0, (double) (midi - 69) / 12.0);
+}
+
+void TrapboxProcessor::trigger808Note (const Note808& n, int /*step*/,
+                                       bool glide, double glideSamples,
+                                       double samplesPerStep)
+{
+    auto& v = voice808;
+    double freq = midiToFreq (n.midi);
+    double stepDur = samplesPerStep;
+    double endAt = -1.0;
+    if (n.lengthSteps < 0.999f || n.lengthSteps > 1.001f)
+        endAt = (double) n.lengthSteps * stepDur;
+
+    bool doGlide = glide && v.active;
+    if (doGlide)
+    {
+        // Glide: no new attack — the pitch ramps from where it is.
+        // The dive does not apply to a glide landing.
+        v.glideStartFreq = v.freq;
+        v.glideTargetFreq = freq;
+        v.glideTotal = juce::jmax (1.0, glideSamples);
+        v.glideRemaining = v.glideTotal;
+        v.diveRemaining = 0.0;
+        v.noteFreq = freq;
+        v.curMidi = n.midi;
+        v.attack = n.attack; v.decay = n.decay;
+        v.sustain = n.sustain; v.release = n.release;
+        v.endAtSamples = endAt;
+        v.samplesSinceTrigger = 0.0;
+        return;
+    }
+
+    v.active = true;
+    v.phase = 0.0;
+    v.t = 0.0;
+    v.samplesSinceTrigger = 0.0;
+    v.env = 0.0;
+    v.envStage = 0;
+    v.attack = n.attack; v.decay = n.decay;
+    v.sustain = n.sustain; v.release = n.release;
+    v.curMidi = n.midi;
+    v.velocity = 1.0f;
+    v.noteFreq = freq;
+    v.glideRemaining = 0.0;
+    v.endAtSamples = endAt;
+    // Dive: the note starts sharp and settles to its pitch. Off
+    // when the Dives toggle is off, or when the dive is 0.
+    if (divesOn && n.dive != 0)
+    {
+        v.diveStartFreq = freq * std::pow (2.0, (double) n.dive / 12.0);
+        v.diveTotal = juce::jmax (1.0, (double) n.diveTimeMs / 1000.0 * sampleRateHz);
+        v.diveRemaining = v.diveTotal;
+        v.freq = v.diveStartFreq;
+    }
+    else
+    {
+        v.diveRemaining = 0.0;
+        v.freq = freq;
+    }
+}
+
+float TrapboxProcessor::render808()
+{
+    auto& v = voice808;
+    if (! v.active) return 0.0f;
+    const double dt = 1.0 / sampleRateHz;
+    v.t += dt;
+    v.samplesSinceTrigger += 1.0;
+
+    // Frequency: the dive settles first, then a glide (never both).
+    if (v.diveRemaining > 0.0)
+    {
+        v.diveRemaining -= 1.0;
+        double frac = 1.0 - juce::jlimit (0.0, 1.0, v.diveRemaining / v.diveTotal);
+        v.freq = v.diveStartFreq + (v.noteFreq - v.diveStartFreq) * frac;
+        if (v.diveRemaining <= 0.0) v.freq = v.noteFreq;
+    }
+    else if (v.glideRemaining > 0.0)
+    {
+        v.glideRemaining -= 1.0;
+        double frac = 1.0 - juce::jlimit (0.0, 1.0, v.glideRemaining / v.glideTotal);
+        v.freq = v.glideStartFreq + (v.glideTargetFreq - v.glideStartFreq) * frac;
+        if (v.glideRemaining <= 0.0)
+        {
+            v.freq = v.glideTargetFreq;
+            v.noteFreq = v.glideTargetFreq;
+        }
+    }
+
+    // ADSR envelope.
+    if (v.envStage == 0) // attack
+    {
+        double a = juce::jmax (0.001, (double) v.attack);
+        v.env += dt / a;
+        if (v.env >= 1.0) { v.env = 1.0; v.envStage = 1; }
+    }
+    else if (v.envStage == 1) // decay
+    {
+        double d = juce::jmax (0.001, (double) v.decay);
+        v.env += ((double) v.sustain - v.env) * (dt / d);
+        if (std::abs (v.env - (double) v.sustain) < 0.005)
+        {
+            v.env = v.sustain;
+            v.envStage = 2;
+        }
+    }
+    else if (v.envStage == 3) // release
+    {
+        double r = juce::jmax (0.001, (double) v.release);
+        v.env -= v.releaseEnv * (dt / r);
+        if (v.env <= 0.0) { v.env = 0.0; v.active = false; return 0.0f; }
+    }
+
+    // Cutoff: the note ends at its length (release from there).
+    if (v.endAtSamples > 0.0 && v.samplesSinceTrigger >= v.endAtSamples
+        && v.envStage != 3)
+    {
+        v.envStage = 3;
+        v.releaseEnv = juce::jmax (0.001, v.env);
+    }
+
+    // Sine + a touch of 2nd harmonic, so the sub reads on small speakers.
+    v.phase += juce::MathConstants<double>::twoPi * v.freq * dt;
+    if (v.phase > juce::MathConstants<double>::twoPi)
+        v.phase -= juce::MathConstants<double>::twoPi;
+    float out = (float) (std::sin (v.phase) * 0.85 + std::sin (v.phase * 2.0) * 0.15);
+    out *= (float) v.env * v.velocity;
+    // Safety: a voice with no end and no next note rings; cap at 4 s.
+    if (v.t > 4.0) v.active = false;
+    return out;
+}
+
+// v12 Mix FX: per-part EQ (LP + HP) then comp. Coefs and comp
+// settings are computed once per block by the caller.
+float TrapboxProcessor::applyMixFx (int ch, float v, float lpCoef, float hpCoef,
+                                    float thrDb, float ratio)
+{
+    if (lpCoef < 1.0f)
+        v = onePoleLP (v, fxLpState[ch], lpCoef);
+    if (hpCoef < 1.0f)
+        v = onePoleHP (v, fxHpState[ch], fxHpPrev[ch], hpCoef);
+    if (ratio > 1.01f && thrDb < -0.01f)
+    {
+        float a = std::abs (v);
+        float& e = fxCompEnv[ch];
+        double atk = 1.0 - std::exp (-1.0 / (0.003 * sampleRateHz));
+        double rel = 1.0 - std::exp (-1.0 / (0.10 * sampleRateHz));
+        e += (float) ((a > e ? atk : rel) * (a - e));
+        float thrLin = std::pow (10.0f, thrDb / 20.0f);
+        if (e > thrLin)
+            v *= std::pow (thrLin / e, 1.0f - 1.0f / ratio);
+    }
+    return v;
+}
+
+void TrapboxProcessor::triggerStepNotes (int step, double samplesPerStep)
+{
+    // Drums: a split note fires sub-notes at even offsets in the step.
+    for (int ch = 0; ch < kNumChannels; ++ch)
+    {
+        if (! pattern[ch][step]
+            || (muteParam[ch] != nullptr && muteParam[ch]->load() > 0.5f))
+            continue;
+        int parts = splitPartCount (drumSplit[ch][step]);
+        float vel = getStepVelocity (ch, step);
+        for (int i = 0; i < parts; ++i)
+        {
+            double offset = (double) i / (double) parts * samplesPerStep;
+            if (i == 0 && offset <= 0.0)
+            {
+                triggerVoice (ch, vel);
+            }
+            else
+            {
+                bool queued = false;
+                for (auto& p : pendingDrum)
+                {
+                    if (! p.active)
+                    {
+                        p.active = true; p.samplesLeft = offset;
+                        p.ch = ch; p.vel = vel; queued = true; break;
+                    }
+                }
+                if (! queued)
+                    triggerVoice (ch, vel);
+            }
+        }
+    }
+
+    // 808: the note fires its first sub-note at the start-trim offset.
+    // Later sub-notes fire only where no earlier handle covers them —
+    // the handle always wins over splits.
+    const Note808& n = note808[step];
+    if (! n.on)
+        return;
+    bool covered = handleCoverUntilStep > (double) step;
+    double glideSamples = covered
+        ? (handleCoverUntilStep - (double) step) * samplesPerStep : 0.0;
+    int parts = splitPartCount (n.split);
+    for (int i = 0; i < parts; ++i)
+    {
+        double pos = (double) step + (double) i / (double) parts;
+        if (i > 0 && handleCoverUntilStep > pos)
+            continue; // the handle overrides this split sub-note
+        double offset = (double) n.startTrim * samplesPerStep
+                      + (double) i / (double) parts * samplesPerStep;
+        if (i == 0 && offset <= 0.0)
+        {
+            trigger808Note (n, step, covered, glideSamples, samplesPerStep);
+        }
+        else
+        {
+            bool queued = false;
+            for (auto& p : pending808)
+            {
+                if (! p.active)
+                {
+                    p.active = true; p.samplesLeft = offset;
+                    p.note = n; p.step = step;
+                    p.glide = (i == 0) && covered;
+                    p.glideSamples = (i == 0) ? glideSamples : 0.0;
+                    queued = true; break;
+                }
+            }
+            if (! queued)
+                trigger808Note (n, step, (i == 0) && covered,
+                                (i == 0) ? glideSamples : 0.0, samplesPerStep);
+        }
+    }
+    // The new note's own handle sets the cover from here on.
+    handleCoverUntilStep = (double) step + (double) n.lengthSteps;
+}
+
 // ---- Audio + sequencer. ----
 void TrapboxProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
 {
@@ -1150,9 +1924,25 @@ void TrapboxProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
             // part of the sequence. Slot notes switch even when the
             // editor is frozen, so an arrangement keeps working while
             // step edits stay protected.
+            // v11: MIDI gate — the note joins the hold stack, and the
+            // pattern plays while a slot note is held. (isNoteOff
+            // below also catches note-on with velocity 0.)
             int slot = slotForPitchClass (note);
             if (slot >= 0)
+            {
+                pushHeldSlot (slot);
                 triggerSlot (slot);
+            }
+        }
+        else if (msg.isNoteOff())
+        {
+            // v11: MIDI gate — releasing a slot note stops the pattern
+            // when nothing is held, or falls back to the most recently
+            // pressed held note. Works while frozen: stopping is not
+            // an edit.
+            int slot = slotForPitchClass (msg.getNoteNumber());
+            if (slot >= 0)
+                releaseHeldSlot (slot);
         }
     }
 
@@ -1185,6 +1975,13 @@ void TrapboxProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
         waitingForBeat = false;
         transportFrozen = false;
         waitingFlag.store (false);
+        // v12: a stopped pattern never fires queued split / trim hits.
+        for (auto& p : pendingDrum) p.active = false;
+        for (auto& p : pending808) p.active = false;
+        // v11: a slot switch queued before Stop never fires on the
+        // next Play. (A switch queued during a transport pause is a
+        // different path: it still fires on resume.)
+        pendingSlot = -1;
     }
     else if (! wasPlaying)
     {
@@ -1238,6 +2035,9 @@ void TrapboxProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
         // isPlaying false — this one path covers both.
         for (int ch = 0; ch < kNumChannels; ++ch)
             voices[ch].active = false;
+        voice808.active = false; // v12: the 808 cuts with the drums
+        for (auto& p : pendingDrum) p.active = false;
+        for (auto& p : pending808) p.active = false;
         transportFrozen = true;
     }
     else if (pendingSlot >= 0 && ! waitingForBeat)
@@ -1251,6 +2051,19 @@ void TrapboxProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
     }
     wasPlaying = playing;
     wasHostPlaying = hostPlaying;
+
+    // v11: mute cuts a ringing voice at once, same as the
+    // transport-stop path. Only the rising edge cuts — the voice
+    // stays cut while muted, and unmuting never restores a tail
+    // that already died. The preview voice is separate and keeps
+    // sounding when its channel is muted.
+    for (int ch = 0; ch < kNumChannels; ++ch)
+    {
+        bool muted = muteParam[ch] != nullptr && muteParam[ch]->load() > 0.5f;
+        if (muted && ! wasMuted[ch])
+            voices[ch].active = false;
+        wasMuted[ch] = muted;
+    }
 
     // v7 preview: a click on a filled sample box starts the sound once,
     // on the next block, even while the transport is stopped.
@@ -1318,8 +2131,48 @@ void TrapboxProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
         }
     }
 
+    // v12 Mix FX coefs, once per block. Defaults (LP 18000, HP 20,
+    // threshold 0, ratio 1) read as wide open / no comp.
+    float fxLpCoef[kNumChannels], fxHpCoef[kNumChannels];
+    float fxThr[kNumChannels], fxRat[kNumChannels];
+    bool fxOn = ! isMixFxBypassed();
+    for (int ch = 0; ch < kNumChannels; ++ch)
+    {
+        float lp = (fxLpParam[ch] != nullptr) ? fxLpParam[ch]->load() : 18000.0f;
+        float hp = (fxHpParam[ch] != nullptr) ? fxHpParam[ch]->load() : 20.0f;
+        fxLpCoef[ch] = (lp >= 17500.0f) ? 1.0f
+            : (float) (1.0 - std::exp (-2.0 * juce::MathConstants<double>::pi * lp / sampleRateHz));
+        fxHpCoef[ch] = (hp <= 25.0f) ? 1.0f
+            : (float) std::exp (-2.0 * juce::MathConstants<double>::pi * hp / sampleRateHz);
+        fxThr[ch] = (fxThrParam[ch] != nullptr) ? fxThrParam[ch]->load() : 0.0f;
+        fxRat[ch] = (fxRatParam[ch] != nullptr) ? fxRatParam[ch]->load() : 1.0f;
+    }
+
     for (int s = 0; s < buffer.getNumSamples(); ++s)
     {
+        // v12: fire queued split / start-trim triggers whose time
+        // has come. A drum queued for a sub-note fires even if the
+        // step has moved on — the hit was scheduled, not skipped.
+        for (auto& p : pendingDrum)
+        {
+            if (! p.active) continue;
+            if ((p.samplesLeft -= 1.0) <= 0.0)
+            {
+                p.active = false;
+                if (muteParam[p.ch] == nullptr || ! muteParam[p.ch]->load())
+                    triggerVoice (p.ch, p.vel);
+            }
+        }
+        for (auto& p : pending808)
+        {
+            if (! p.active) continue;
+            if ((p.samplesLeft -= 1.0) <= 0.0)
+            {
+                p.active = false;
+                trigger808Note (p.note, p.step, p.glide, p.glideSamples, samplesPerStep);
+            }
+        }
+
         if (playing)
         {
             if (waitingForBeat)
@@ -1334,9 +2187,7 @@ void TrapboxProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
                 {
                     samplesToNextStep += samplesPerStep;
                     currentStep = (currentStep + 1) % kNumSteps;
-                    for (int ch = 0; ch < kNumChannels; ++ch)
-                        if (pattern[ch][currentStep] && ! muteParam[ch]->load())
-                            triggerVoice (ch, getStepVelocity (ch, currentStep));
+                    triggerStepNotes (currentStep, samplesPerStep);
                 }
             }
             // pendingStart: PLAY is armed, Studio One stopped — silent.
@@ -1353,6 +2204,8 @@ void TrapboxProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
         {
             if (! voices[ch].active) continue;
             float v = renderVoice (ch, voices[ch]) * volParam[ch]->load();
+            if (fxOn)
+                v = applyMixFx (ch, v, fxLpCoef[ch], fxHpCoef[ch], fxThr[ch], fxRat[ch]);
             int bus = getOutputBus (ch);
             if (bus == 0 || ! busFits[bus])
             {
@@ -1365,11 +2218,15 @@ void TrapboxProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
                     busR[bus][s] += v;
             }
         }
+        // v12: the 808 lane is mono and routes to Mix only.
+        mix += render808();
         mix += renderPreview();
 
         if (busFits[0])
         {
-            float out = std::tanh (mix * master * 0.9f);
+            // v12: the master bypass kills the Mix tanh too, so off
+            // means fully dry.
+            float out = fxOn ? std::tanh (mix * master * 0.9f) : mix * master;
             busL[0][s] = out;
             if (busR[0] != busL[0])
                 busR[0][s] = out;
@@ -1416,6 +2273,56 @@ void TrapboxProcessor::getStateInformation (juce::MemoryBlock& destData)
         }
     }
     xml->addChildElement (slots);
+    // v12: the 808 lane (one copy per slot), the drum splits, the
+    // scale, the octave view, the Dives toggle, the channel order.
+    auto* e808 = new juce::XmlElement ("808");
+    e808->setAttribute ("scaleRoot", scaleRoot);
+    e808->setAttribute ("scaleType", scaleType);
+    e808->setAttribute ("octaveView", octaveView);
+    e808->setAttribute ("divesOn", divesOn ? 1 : 0);
+    juce::String orderStr;
+    for (int i = 0; i < kNumChannels; ++i)
+    {
+        if (i > 0) orderStr += ",";
+        orderStr += juce::String (channelOrder[i]);
+    }
+    e808->setAttribute ("order", orderStr);
+    for (int sl = 0; sl < kNumSlots; ++sl)
+    {
+        // Drum splits for this slot (live copy for the current slot).
+        for (int ch = 0; ch < kNumChannels; ++ch)
+        {
+            juce::String row;
+            for (int s = 0; s < kNumSteps; ++s)
+            {
+                if (s > 0) row += ",";
+                row += juce::String (sl == currentSlot ? drumSplit[ch][s]
+                                                        : slotDrumSplit[sl][ch][s]);
+            }
+            e808->setAttribute ("d" + juce::String (sl) + "ch" + juce::String (ch), row);
+        }
+        // 808 notes for this slot (live copy for the current slot).
+        juce::String notes;
+        for (int s = 0; s < kNumSteps; ++s)
+        {
+            const Note808& n = (sl == currentSlot) ? note808[s] : slot808[sl][s];
+            if (s > 0) notes += ";";
+            notes += juce::String (n.on ? 1 : 0) + ","
+                   + juce::String (n.midi) + ","
+                   + juce::String (n.offScale ? 1 : 0) + ","
+                   + juce::String (n.lengthSteps, 3) + ","
+                   + juce::String (n.dive) + ","
+                   + juce::String (n.diveTimeMs, 1) + ","
+                   + juce::String (n.attack, 3) + ","
+                   + juce::String (n.decay, 3) + ","
+                   + juce::String (n.sustain, 3) + ","
+                   + juce::String (n.release, 3) + ","
+                   + juce::String (n.startTrim, 3) + ","
+                   + juce::String (n.split);
+        }
+        e808->setAttribute ("s" + juce::String (sl), notes);
+    }
+    xml->addChildElement (e808);
     // v7: custom presets per channel + the next Custom N number, so
     // saved patterns and their names survive a session reload.
     auto* customs = new juce::XmlElement ("CUSTOMS");
@@ -1561,6 +2468,26 @@ public:
     }
 };
 
+// v11: ONE small delete menu, reused for every delete that needs
+// a confirm. Right-click never deletes on its own: the menu opens
+// right where the mouse is, with a single "Delete" item, and only
+// a click on that item runs onDelete. Clicking elsewhere or Esc
+// closes it with no delete. The anchor component is the target:
+// if it is deleted while the menu is open, the action never runs.
+static void showDeleteMenu (juce::Component* anchor, std::function<void()> onDelete)
+{
+    juce::PopupMenu menu;
+    menu.addItem (1, "Delete");
+    menu.showMenuAsync (juce::PopupMenu::Options()
+                            .withTargetComponent (anchor)
+                            .withMousePosition(),
+                        [onDelete] (int result)
+                        {
+                            if (result == 1 && onDelete != nullptr)
+                                onDelete();
+                        });
+}
+
 // v9: trash icon for a custom preset row. Grey by default, red on
 // hover, click deletes that preset. Built-in rows never show one.
 class TrashButton : public juce::TextButton
@@ -1646,8 +2573,15 @@ public:
             addAndMakeVisible (rows[i]);
             trash[i].onTrashClick = [this, i]
             {
-                if (onDeleteRow != nullptr)
-                    onDeleteRow (i);
+                // v11: the trash icon asks first (inline menu), it
+                // never deletes at once. The menu opens at the mouse,
+                // right where the icon was clicked.
+                if (onDeleteRow == nullptr) return;
+                showDeleteMenu (&trash[i], [this, i]
+                {
+                    if (onDeleteRow != nullptr)
+                        onDeleteRow (i);
+                });
             };
             addAndMakeVisible (trash[i]);
             trash[i].setVisible (false);
@@ -1727,6 +2661,20 @@ public:
         int idx = (e.y - 4) / 20;
         if (idx < 0 || idx >= numRows)
             return;
+        // v11: right-click a custom row asks first (inline menu).
+        // Built-in rows never delete. Any other click selects.
+        if (e.mods.isRightButtonDown())
+        {
+            if (idx >= 4 && onDeleteRow != nullptr)
+            {
+                showDeleteMenu (this, [this, idx]
+                {
+                    if (onDeleteRow != nullptr)
+                        onDeleteRow (idx);
+                });
+            }
+            return;
+        }
         // v9: click selects. Delete is the trash icon, not right-click.
         if (onSelectRow != nullptr)
             onSelectRow (idx);
@@ -1763,6 +2711,8 @@ class SampleSlotButton : public juce::TextButton,
 {
 public:
     std::function<void (const juce::StringArray&)> onDropFiles;
+    // v11: right-click asks first (inline Delete menu). Never deletes.
+    std::function<void()> onRightClick;
 
     bool isInterestedInFileDrag (const juce::StringArray& files) override
     {
@@ -1777,6 +2727,19 @@ public:
         if (onDropFiles != nullptr)
             onDropFiles (files);
     }
+
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        // v11: right-click never previews (JUCE buttons treat any
+        // button as a press) — it opens the Delete menu instead.
+        if (e.mods.isRightButtonDown())
+        {
+            if (onRightClick != nullptr)
+                onRightClick();
+            return;
+        }
+        TextButton::mouseDown (e);
+    }
 };
 
 // v8: a step button with a velocity fill bar. The wheel changes the
@@ -1785,6 +2748,8 @@ class StepButton : public juce::TextButton
 {
 public:
     std::function<void (int)> onVelocityWheel; // +1 / -1 notch
+    // v11: right-click deletes just this step (low stakes, no menu).
+    std::function<void()> onRightClick;
     int stepIndex = 0;
     float velocity = 1.0f;
     bool hovering = false;
@@ -1803,9 +2768,22 @@ public:
         repaint();
     }
 
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        // v11: right-click never toggles (JUCE buttons treat any
+        // button as a press) — it deletes just this step instead.
+        if (e.mods.isRightButtonDown())
+        {
+            if (onRightClick != nullptr)
+                onRightClick();
+            return;
+        }
+        TextButton::mouseDown (e);
+    }
+
     void setVelocity (float v)
     {
-        velocity = juce::jlimit (0.05f, 1.0f, v);
+        velocity = juce::jlimit (0.0f, 1.0f, v);
         repaint();
     }
 
@@ -1832,6 +2810,839 @@ public:
             g.setColour (juce::Colour (0xFFFF7A1A));
             g.fillRect (bounds.getX(), bounds.getBottom() - fillH, bounds.getWidth(), fillH);
         }
+        // v11: the box is a glass — a rim around it, the orange fill
+        // rising from the bottom in proportion to the velocity. Full
+        // glass = full velocity, half glass = 50%. The rim draws
+        // last so it reads over the fill edge.
+        g.setColour (juce::Colour (0xFF666666));
+        g.drawRect (bounds, 1);
+    }
+};
+
+// v12 step menu: right-click ANY step and a small box opens ABOVE the
+// step, with a small arrow at the bottom pointing at the step.
+// Drum steps: a Split row (1/16, 32nd, 1/8 trip, 1/16 trip) — scroll
+// on the value changes it live, hover opens a dropdown, click picks.
+// 808 notes: Pitch and Octave (+/-), Dive time, and a minimal ADSR
+// (4 small sliders). The menu is a plain JUCE component (no native
+// window), so it paints under Xvfb too.
+static const char* kSplitNames[4] = { "1/16", "32nd", "1/8 trip", "1/16 trip" };
+
+class StepMenuPopup : public juce::Component
+{
+public:
+    enum Mode { Drum, Note808 };
+
+    std::function<void()> onChanged; // refresh the editor after an edit
+    std::function<void()> onClose;   // the menu wants to close
+
+    StepMenuPopup (TrapboxProcessor& p) : processor (p)
+    {
+        setAlwaysOnTop (true);
+        splitValue.setFont (juce::Font (12.0f).boldened());
+        splitValue.setColour (juce::Label::textColourId, juce::Colours::white);
+        splitValue.setInterceptsMouseClicks (false, false);
+        addAndMakeVisible (splitValue);
+        splitLabel.setText ("Split:", juce::dontSendNotification);
+        splitLabel.setFont (juce::Font (12.0f));
+        splitLabel.setInterceptsMouseClicks (false, false);
+        addAndMakeVisible (splitLabel);
+
+        pitchLabel.setText ("Pitch:", juce::dontSendNotification);
+        pitchLabel.setFont (juce::Font (12.0f));
+        pitchLabel.setInterceptsMouseClicks (false, false);
+        addAndMakeVisible (pitchLabel);
+        pitchValue.setFont (juce::Font (12.0f).boldened());
+        pitchValue.setColour (juce::Label::textColourId, juce::Colours::white);
+        pitchValue.setInterceptsMouseClicks (false, false);
+        addAndMakeVisible (pitchValue);
+        octaveLabel.setText ("Octave:", juce::dontSendNotification);
+        octaveLabel.setFont (juce::Font (12.0f));
+        octaveLabel.setInterceptsMouseClicks (false, false);
+        addAndMakeVisible (octaveLabel);
+        octaveValue.setFont (juce::Font (12.0f).boldened());
+        octaveValue.setColour (juce::Label::textColourId, juce::Colours::white);
+        octaveValue.setInterceptsMouseClicks (false, false);
+        addAndMakeVisible (octaveValue);
+        diveLabel.setText ("Dive:", juce::dontSendNotification);
+        diveLabel.setFont (juce::Font (12.0f));
+        diveLabel.setInterceptsMouseClicks (false, false);
+        addAndMakeVisible (diveLabel);
+        split808Label.setText ("Split:", juce::dontSendNotification);
+        split808Label.setFont (juce::Font (12.0f));
+        split808Label.setInterceptsMouseClicks (false, false);
+        addAndMakeVisible (split808Label);
+        split808Value.setFont (juce::Font (12.0f).boldened());
+        split808Value.setColour (juce::Label::textColourId, juce::Colours::white);
+        split808Value.setInterceptsMouseClicks (false, false);
+        addAndMakeVisible (split808Value);
+
+        auto setupBtn = [this] (juce::TextButton& b, const char* t)
+        {
+            b.setButtonText (t);
+            b.setColour (juce::TextButton::buttonColourId, juce::Colour (0xFF3A3A3A));
+            addAndMakeVisible (b);
+        };
+        setupBtn (pitchMinus, "-"); setupBtn (pitchPlus, "+");
+        setupBtn (octaveMinus, "-"); setupBtn (octavePlus, "+");
+        pitchMinus.onClick = [this] { shiftPitch (-1); };
+        pitchPlus.onClick = [this] { shiftPitch (1); };
+        octaveMinus.onClick = [this] { shiftPitch (-12); };
+        octavePlus.onClick = [this] { shiftPitch (12); };
+
+        auto setupSlider = [this] (juce::Slider& s, double lo, double hi, double step)
+        {
+            s.setSliderStyle (juce::Slider::LinearHorizontal);
+            s.setRange (lo, hi, step);
+            s.setTextBoxStyle (juce::Slider::TextBoxRight, false, 44, 16);
+            s.setColour (juce::Slider::thumbColourId, juce::Colour (0xFFFF7A1A));
+            addAndMakeVisible (s);
+        };
+        setupSlider (diveSlider, 1.0, 200.0, 1.0);
+        setupSlider (attackSlider, 1.0, 500.0, 1.0);
+        setupSlider (decaySlider, 1.0, 2000.0, 1.0);
+        setupSlider (sustainSlider, 0.0, 1.0, 0.01);
+        setupSlider (releaseSlider, 1.0, 2000.0, 1.0);
+        diveSlider.onValueChange = [this] { writeNote(); };
+        attackSlider.onValueChange = [this] { writeNote(); };
+        decaySlider.onValueChange = [this] { writeNote(); };
+        sustainSlider.onValueChange = [this] { writeNote(); };
+        releaseSlider.onValueChange = [this] { writeNote(); };
+        adsrLabels[0].setText ("A", juce::dontSendNotification);
+        adsrLabels[1].setText ("D", juce::dontSendNotification);
+        adsrLabels[2].setText ("S", juce::dontSendNotification);
+        adsrLabels[3].setText ("R", juce::dontSendNotification);
+        for (auto& l : adsrLabels)
+        {
+            l.setFont (juce::Font (11.0f));
+            l.setInterceptsMouseClicks (false, false);
+            addAndMakeVisible (l);
+        }
+    }
+
+    void showDrum (int ch_, int step_)
+    {
+        mode = Drum;
+        ch = ch_; step = step_;
+        showSplitList = false;
+        splitValue.setText (kSplitNames[processor.getDrumSplit (ch, step)],
+                            juce::dontSendNotification);
+        setSize (180, 34);
+        setVisible (true);
+    }
+
+    void showNote808 (int step_)
+    {
+        mode = Note808;
+        ch = -1; step = step_;
+        showSplitList = false;
+        readNote();
+        setSize (220, 220);
+        setVisible (true);
+    }
+
+    Mode getMode() const { return mode; }
+    int getStep() const { return step; }
+    int getChannel() const { return ch; }
+    bool isSplitListOpen() const { return showSplitList; }
+
+    void paint (juce::Graphics& g) override
+    {
+        g.fillAll (juce::Colour (0xFF2A2A2A));
+        g.setColour (juce::Colour (0xFF555555));
+        g.drawRect (getLocalBounds(), 1);
+        // Small arrow at the bottom centre, pointing at the step.
+        g.setColour (juce::Colour (0xFF2A2A2A));
+        juce::Path arrow;
+        int cx = getWidth() / 2;
+        arrow.addTriangle ((float) cx - 7, (float) getHeight() - 1,
+                           (float) cx + 7, (float) getHeight() - 1,
+                           (float) cx, (float) getHeight() - 9);
+        g.fillPath (arrow);
+        if (mode == Drum && showSplitList)
+        {
+            for (int i = 0; i < 4; ++i)
+            {
+                bool cur = (i == processor.getDrumSplit (ch, step));
+                g.setColour (cur ? juce::Colour (0xFFFF7A1A) : juce::Colour (0xFF3A3A3A));
+                g.fillRect (4, 30 + i * 20, getWidth() - 8, 19);
+                g.setColour (juce::Colours::white);
+                g.setFont (12.0f);
+                g.drawText (kSplitNames[i], 10, 30 + i * 20, getWidth() - 16, 19,
+                            juce::Justification::centredLeft);
+            }
+        }
+    }
+
+    void resized() override
+    {
+        if (mode == Drum)
+        {
+            splitLabel.setBounds (8, 7, 40, 20);
+            splitValue.setBounds (52, 7, 120, 20);
+            return;
+        }
+        pitchLabel.setBounds (8, 6, 44, 20);
+        pitchMinus.setBounds (56, 6, 22, 20);
+        pitchValue.setBounds (82, 6, 52, 20);
+        pitchPlus.setBounds (138, 6, 22, 20);
+        octaveLabel.setBounds (8, 30, 48, 20);
+        octaveMinus.setBounds (56, 30, 22, 20);
+        octaveValue.setBounds (82, 30, 52, 20);
+        octavePlus.setBounds (138, 30, 22, 20);
+        diveLabel.setBounds (8, 54, 40, 20);
+        diveSlider.setBounds (52, 54, 160, 20);
+        juce::Slider* adsr[4] = { &attackSlider, &decaySlider, &sustainSlider, &releaseSlider };
+        for (int i = 0; i < 4; ++i)
+        {
+            int y = 78 + i * 28;
+            adsrLabels[i].setBounds (8, y, 14, 20);
+            adsr[i]->setBounds (24, y, 188, 20);
+        }
+        split808Label.setBounds (8, 190, 40, 20);
+        split808Value.setBounds (52, 190, 120, 20);
+    }
+
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        if (mode == Drum && showSplitList)
+        {
+            int idx = (e.y - 30) / 20;
+            if (idx >= 0 && idx < 4)
+            {
+                processor.setDrumSplit (ch, step, idx);
+                if (onChanged != nullptr) onChanged();
+                if (onClose != nullptr) onClose();
+            }
+            return;
+        }
+        // 808 note menu: click the Split row to cycle it.
+        if (mode == Note808 && e.y >= 188 && e.y <= 212)
+        {
+            cycle808Split (1);
+            return;
+        }
+    }
+
+    void mouseMove (const juce::MouseEvent& e) override
+    {
+        if (mode != Drum) return;
+        // Hover the value row opens the dropdown.
+        bool over = (e.y >= 4 && e.y <= 28);
+        if (over != showSplitList)
+        {
+            showSplitList = over;
+            setSize (180, over ? 114 : 34);
+            resized();
+            repaint();
+        }
+    }
+
+    void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails& wheel) override
+    {
+        if (wheel.deltaY == 0.0f) return;
+        if (mode == Drum)
+        {
+            int cur = processor.getDrumSplit (ch, step);
+            int next = (cur + (wheel.deltaY > 0.0f ? 1 : 3)) % 4;
+            processor.setDrumSplit (ch, step, next);
+            splitValue.setText (kSplitNames[next], juce::dontSendNotification);
+            if (onChanged != nullptr) onChanged();
+            repaint();
+            return;
+        }
+        if (mode == Note808)
+            cycle808Split (wheel.deltaY > 0.0f ? 1 : -1);
+    }
+
+private:
+    void readNote()
+    {
+        auto n = processor.get808Note (step);
+        pitchValue.setText (midiNoteName (n.midi), juce::dontSendNotification);
+        octaveValue.setText (juce::String (n.midi / 12 - 1), juce::dontSendNotification);
+        diveSlider.setValue ((double) n.diveTimeMs, juce::dontSendNotification);
+        attackSlider.setValue ((double) n.attack * 1000.0, juce::dontSendNotification);
+        decaySlider.setValue ((double) n.decay * 1000.0, juce::dontSendNotification);
+        sustainSlider.setValue ((double) n.sustain, juce::dontSendNotification);
+        releaseSlider.setValue ((double) n.release * 1000.0, juce::dontSendNotification);
+        split808Value.setText (kSplitNames[n.split], juce::dontSendNotification);
+    }
+
+    void cycle808Split (int dir)
+    {
+        auto n = processor.get808Note (step);
+        n.split = (n.split + dir + 4) % 4;
+        processor.set808Note (step, n);
+        split808Value.setText (kSplitNames[n.split], juce::dontSendNotification);
+        if (onChanged != nullptr) onChanged();
+        repaint();
+    }
+
+    void shiftPitch (int semis)
+    {
+        auto n = processor.get808Note (step);
+        int m = juce::jlimit (12, 108, n.midi + semis);
+        if (! n.offScale)
+            m = processor.snap808ToScale (m);
+        n.midi = m;
+        processor.set808Note (step, n);
+        readNote();
+        if (onChanged != nullptr) onChanged();
+    }
+
+    void writeNote()
+    {
+        auto n = processor.get808Note (step);
+        n.diveTimeMs = (float) diveSlider.getValue();
+        n.attack = (float) (attackSlider.getValue() / 1000.0);
+        n.decay = (float) (decaySlider.getValue() / 1000.0);
+        n.sustain = (float) sustainSlider.getValue();
+        n.release = (float) (releaseSlider.getValue() / 1000.0);
+        processor.set808Note (step, n);
+        if (onChanged != nullptr) onChanged();
+    }
+
+    TrapboxProcessor& processor;
+    Mode mode = Drum;
+    int ch = -1, step = 0;
+    bool showSplitList = false;
+    juce::Label splitLabel, splitValue;
+    juce::Label pitchLabel, pitchValue, octaveLabel, octaveValue, diveLabel;
+    juce::Label split808Label, split808Value;
+    juce::TextButton pitchMinus, pitchPlus, octaveMinus, octavePlus;
+    juce::Slider diveSlider, attackSlider, decaySlider, sustainSlider, releaseSlider;
+    std::array<juce::Label, 4> adsrLabels;
+};
+
+// v12 808 strip: the docked piano-roll strip under the drum grid, and
+// the full roll on demand. One class, sized by the caller: the docked
+// strip is 42 px per step and 14 px per row, the full roll is bigger
+// with note names on the left. One octave of scale notes (7 rows).
+// Out-of-key notes sit in the gap between rows at their exact pitch
+// height, in a different colour. A note is one block per step; the
+// left handle trims the start (drag left/right) and sets the dive
+// (drag up/down, +/-12 semitones, ignores the key); the right handle
+// sets the duration (drag right extends, up to 5 steps — reach into
+// the next note and it glides, the depth sets the glide time).
+// Click an empty step to place a note, drag a note to move it,
+// scroll on a note to change its pitch, drag a box over empty space
+// to select notes, Shift+Up/Down shifts the selection one octave.
+class Strip808 : public juce::Component
+{
+public:
+    std::function<void()> onChanged;      // refresh the editor
+    std::function<void (int)> onNoteMenu; // right-click a note
+
+    Strip808 (TrapboxProcessor& p, int stepW_, int rowH_, bool showNames_)
+        : processor (p), stepW (stepW_), rowH (rowH_), showNames (showNames_)
+    {
+        setWantsKeyboardFocus (true);
+    }
+
+    int getStepW() const { return stepW; }
+    int getRowH() const { return rowH; }
+    int getGutter() const { return showNames ? 44 : 0; }
+    int stripWidth() const { return getGutter() + 16 * stepW; }
+    int stripHeight() const { return 7 * rowH; }
+    const std::set<int>& getSelected() const { return selected; }
+    void clearSelection() { selected.clear(); repaint(); }
+    void refresh() { repaint(); }
+
+    // Pitch axis: the top of the strip is one octave above the view
+    // base, the bottom is the base. Scale rows sit at their pitch.
+    int baseMidi() const { return processor.get808OctaveView() * 12 + 12; }
+    float pxPerSemitone() const { return (float) stripHeight() / 12.0f; }
+    int yForMidi (int midi) const
+    {
+        return (int) std::round ((baseMidi() + 12 - midi) * pxPerSemitone());
+    }
+    int midiForY (int y) const
+    {
+        return baseMidi() + 12 - (int) std::round (y / pxPerSemitone());
+    }
+    int stepForX (int x) const
+    {
+        return juce::jlimit (0, 15, (x - getGutter()) / stepW);
+    }
+    juce::Rectangle<int> blockFor (int s) const
+    {
+        auto n = processor.get808Note (s);
+        int bh = juce::jmax (10, rowH - 2);
+        int w = juce::jmax (stepW / 2, (int) std::round (stepW * n.lengthSteps));
+        return { getGutter() + s * stepW + 1, yForMidi (n.midi) - bh / 2, w - 2, bh };
+    }
+    bool stepCoveredByHandle (int s) const
+    {
+        for (int t = 0; t < s; ++t)
+        {
+            auto n = processor.get808Note (t);
+            if (n.on && t + n.lengthSteps > (float) s)
+                return true;
+        }
+        return false;
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        g.fillAll (juce::Colour (0xFF1A1A1A));
+        // Scale rows: one line per scale note in the view octave.
+        auto intervals = processor.get808ScaleIntervals();
+        g.setColour (juce::Colour (0xFF333333));
+        for (int iv : intervals)
+        {
+            int y = yForMidi (baseMidi() + iv);
+            g.drawLine (0.0f, (float) y, (float) getWidth(), (float) y, 1.0f);
+        }
+        if (showNames)
+        {
+            g.setColour (juce::Colours::white);
+            g.setFont (11.0f);
+            for (int i = 0; i < (int) intervals.size(); ++i)
+            {
+                int midi = baseMidi() + intervals[(int) intervals.size() - 1 - i];
+                g.drawText (midiNoteName (midi), 2, yForMidi (midi) - 7, 40, 14,
+                            juce::Justification::centredLeft);
+            }
+        }
+        // Steps covered by a handle extension: grey the column.
+        for (int s = 0; s < 16; ++s)
+        {
+            if (stepCoveredByHandle (s))
+            {
+                g.setColour (juce::Colour (0x40000000));
+                g.fillRect (getGutter() + s * stepW, 0, stepW, getHeight());
+            }
+        }
+        // Step grid.
+        g.setColour (juce::Colour (0xFF222222));
+        for (int s = 0; s <= 16; ++s)
+            g.drawLine ((float) (getGutter() + s * stepW), 0.0f,
+                        (float) (getGutter() + s * stepW), (float) getHeight(), 1.0f);
+        // Glide lines: a note whose handle reaches the next note draws
+        // a slope from its pitch to the next note's pitch.
+        for (int s = 0; s < 15; ++s)
+        {
+            auto n = processor.get808Note (s);
+            if (! n.on) continue;
+            int next = -1;
+            for (int t = s + 1; t < 16; ++t)
+                if (processor.get808Note (t).on) { next = t; break; }
+            if (next < 0) continue;
+            if (s + n.lengthSteps <= (float) next) continue;
+            auto m = processor.get808Note (next);
+            g.setColour (juce::Colour (0xFFFF7A1A));
+            g.drawLine ((float) (getGutter() + s * stepW + (int) (stepW * n.lengthSteps)),
+                        (float) yForMidi (n.midi),
+                        (float) (getGutter() + next * stepW),
+                        (float) yForMidi (m.midi), 2.0f);
+        }
+        // Notes.
+        for (int s = 0; s < 16; ++s)
+        {
+            auto n = processor.get808Note (s);
+            if (! n.on) continue;
+            auto b = blockFor (s);
+            bool sel = selected.count (s) != 0;
+            g.setColour (n.offScale ? juce::Colour (0xFFB46AFF)   // out-of-key: purple
+                                    : juce::Colour (0xFFFF7A1A)); // on-scale: orange
+            g.fillRect (b);
+            if (sel)
+            {
+                g.setColour (juce::Colours::white);
+                g.drawRect (b, 2);
+            }
+            // Handles: a darker grip at each end.
+            g.setColour (juce::Colour (0xFF993D00));
+            g.fillRect (b.getX(), b.getY(), 6, b.getHeight());
+            g.fillRect (b.getRight() - 6, b.getY(), 6, b.getHeight());
+            // Dive marker: a short line from the dive pitch to the note.
+            if (processor.get808DivesOn() && n.dive != 0)
+            {
+                g.setColour (juce::Colour (0xFFFFD24A));
+                g.drawLine ((float) b.getX() + 3, (float) yForMidi (n.midi + n.dive),
+                            (float) b.getX() + 3, (float) yForMidi (n.midi), 2.0f);
+            }
+            // Split ticks: a step split in two or three shows its
+            // sub-step marks inside the block.
+            int subs = splitPartCount (n.split);
+            if (subs > 1)
+            {
+                g.setColour (juce::Colour (0x66FFFFFF));
+                for (int k = 1; k < subs; ++k)
+                {
+                    int x = b.getX() + b.getWidth() * k / subs;
+                    g.drawLine ((float) x, (float) b.getY(), (float) x, (float) b.getBottom(), 1.0f);
+                }
+            }
+        }
+        // Drag-box.
+        if (dragMode == DragBox && dragBox.getWidth() > 0)
+        {
+            g.setColour (juce::Colour (0x40FFFFFF));
+            g.fillRect (dragBox);
+            g.setColour (juce::Colours::white);
+            g.drawRect (dragBox, 1);
+        }
+    }
+
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        grabKeyboardFocus();
+        dragStart = e.getPosition();
+        dragMoved = false;
+        dragMode = None;
+        int s = stepForX (e.x);
+        int hit = hitNote (e.getPosition());
+        if (e.mods.isRightButtonDown())
+        {
+            if (hit >= 0 && onNoteMenu != nullptr)
+                onNoteMenu (hit);
+            return;
+        }
+        if (hit >= 0)
+        {
+            auto b = blockFor (hit);
+            dragStep = hit;
+            dragNote = processor.get808Note (hit);
+            bool wasSelected = selected.count (hit) != 0;
+            if (e.x - b.getX() <= 6)
+                dragMode = LeftHandle;
+            else if (b.getRight() - e.x <= 6)
+                dragMode = RightHandle;
+            else
+            {
+                dragMode = MoveNote;
+                if (wasSelected && selected.size() == 1)
+                    maybeToggleOff = true;
+                else
+                {
+                    selected.clear();
+                    selected.insert (hit);
+                    maybeToggleOff = false;
+                }
+            }
+            repaint();
+            return;
+        }
+        // Empty space: a click places a note, a drag draws a box.
+        dragMode = DragBox;
+        dragBox = { e.getPosition(), e.getPosition() };
+        dragStep = s;
+    }
+
+    void mouseDrag (const juce::MouseEvent& e) override
+    {
+        int dx = e.x - dragStart.x;
+        int dy = e.y - dragStart.y;
+        if (std::abs (dx) > 3 || std::abs (dy) > 3)
+            dragMoved = true;
+        if (dragMode == MoveNote)
+        {
+            maybeToggleOff = false;
+            // Pitch: up/down by semitones from the drag start.
+            int semis = -(int) std::round (dy / pxPerSemitone());
+            int raw = juce::jlimit (12, 108, dragNote.midi + semis);
+            bool chromatic = e.mods.isShiftDown() || dragNote.offScale;
+            int m = chromatic ? raw : processor.snap808ToScale (raw);
+            auto n = processor.get808Note (dragStep);
+            n.midi = m;
+            n.offScale = chromatic && ! processor.note808InScale (m);
+            processor.set808Note (dragStep, n);
+            // Step: drag sideways past half a step moves the note.
+            int target = juce::jlimit (0, 15, dragStep + (int) std::round ((float) dx / (float) stepW));
+            if (target != dragStep && ! processor.get808Note (target).on)
+            {
+                auto moving = processor.get808Note (dragStep);
+                Note808 empty;
+                processor.set808Note (dragStep, empty);
+                processor.set808Note (target, moving);
+                dragStep = target;
+                dragNote = moving;
+            }
+            if (onChanged != nullptr) onChanged();
+            repaint();
+        }
+        else if (dragMode == LeftHandle)
+        {
+            auto n = processor.get808Note (dragStep);
+            n.startTrim = juce::jlimit (0.0f, 0.9f, dragNote.startTrim + (float) dx / (float) stepW);
+            if (processor.get808DivesOn())
+                n.dive = juce::jlimit (-12, 12, dragNote.dive - (int) std::round (dy / pxPerSemitone()));
+            processor.set808Note (dragStep, n);
+            if (onChanged != nullptr) onChanged();
+            repaint();
+        }
+        else if (dragMode == RightHandle)
+        {
+            auto n = processor.get808Note (dragStep);
+            n.lengthSteps = juce::jlimit (0.05f, 5.0f, dragNote.lengthSteps + (float) dx / (float) stepW);
+            processor.set808Note (dragStep, n);
+            if (onChanged != nullptr) onChanged();
+            repaint();
+        }
+        else if (dragMode == DragBox)
+        {
+            dragBox = { juce::jmin (dragStart.x, e.x), juce::jmin (dragStart.y, e.y),
+                        std::abs (dx), std::abs (dy) };
+            repaint();
+        }
+    }
+
+    void mouseUp (const juce::MouseEvent& e) override
+    {
+        if (dragMode == DragBox)
+        {
+            if (! dragMoved)
+            {
+                // Plain click on empty space places a note at the
+                // clicked row's pitch (scale-snapped, Shift = chromatic).
+                int s = stepForX (e.x);
+                int m = midiForY (e.y);
+                bool chromatic = e.mods.isShiftDown();
+                if (! chromatic)
+                    m = processor.snap808ToScale (m);
+                Note808 n;
+                n.on = true;
+                n.midi = juce::jlimit (12, 108, m);
+                n.offScale = chromatic && ! processor.note808InScale (n.midi);
+                processor.set808Note (s, n);
+                selected.clear();
+                selected.insert (s);
+                if (onChanged != nullptr) onChanged();
+            }
+            else
+            {
+                // Drag-box select: notes whose block touches the box.
+                selected.clear();
+                for (int s = 0; s < 16; ++s)
+                    if (processor.get808Note (s).on && dragBox.intersects (blockFor (s)))
+                        selected.insert (s);
+            }
+            dragBox = {};
+        }
+        else if (dragMode == MoveNote && maybeToggleOff && ! dragMoved)
+        {
+            // Click a note that was already selected: toggle it off.
+            Note808 empty;
+            processor.set808Note (dragStep, empty);
+            selected.erase (dragStep);
+            if (onChanged != nullptr) onChanged();
+        }
+        dragMode = None;
+        maybeToggleOff = false;
+        repaint();
+    }
+
+    void mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel) override
+    {
+        int hit = hitNote (e.getPosition());
+        if (hit < 0 || wheel.deltaY == 0.0f) return;
+        auto n = processor.get808Note (hit);
+        int m = juce::jlimit (12, 108, n.midi + (wheel.deltaY > 0.0f ? 1 : -1));
+        bool chromatic = e.mods.isShiftDown() || n.offScale;
+        if (! chromatic)
+            m = processor.snap808ToScale (m);
+        n.midi = m;
+        n.offScale = chromatic && ! processor.note808InScale (m);
+        processor.set808Note (hit, n);
+        if (onChanged != nullptr) onChanged();
+        repaint();
+    }
+
+    bool keyPressed (const juce::KeyPress& key) override
+    {
+        // Shift+Up / Shift+Down shifts the selection one octave, and
+        // the view follows the moved notes so they stay visible.
+        if (key.getModifiers().isShiftDown()
+            && (key.getKeyCode() == juce::KeyPress::upKey
+                || key.getKeyCode() == juce::KeyPress::downKey))
+        {
+            if (selected.empty()) return true;
+            int d = (key.getKeyCode() == juce::KeyPress::upKey) ? 12 : -12;
+            for (int s : selected)
+            {
+                auto n = processor.get808Note (s);
+                n.midi = juce::jlimit (12, 108, n.midi + d);
+                processor.set808Note (s, n);
+            }
+            int first = *selected.begin();
+            int m = processor.get808Note (first).midi;
+            int view = juce::jlimit (0, 8, m / 12 - 1);
+            processor.set808OctaveView (view);
+            if (onChanged != nullptr) onChanged();
+            repaint();
+            return true;
+        }
+        return false;
+    }
+
+private:
+    int hitNote (juce::Point<int> p) const
+    {
+        for (int s = 0; s < 16; ++s)
+            if (processor.get808Note (s).on && blockFor (s).contains (p))
+                return s;
+        return -1;
+    }
+
+    enum DragMode { None, MoveNote, LeftHandle, RightHandle, DragBox };
+    TrapboxProcessor& processor;
+    int stepW, rowH;
+    bool showNames;
+    std::set<int> selected;
+    DragMode dragMode = None;
+    juce::Point<int> dragStart;
+    juce::Rectangle<int> dragBox;
+    int dragStep = 0;
+    Note808 dragNote;
+    bool dragMoved = false;
+    bool maybeToggleOff = false;
+};
+
+// v12 Mix FX side panel: a console with EQ and compression for each
+// drum part, plus one power button that turns all Mix FX off and on
+// (recorded as a master bypass — off also kills the Mix bus tanh, so
+// off means fully dry). It floats over the grid as an overlay, it
+// never resizes the window, and it starts closed. Each row shows the
+// part's output bus next to its EQ/comp, so routing and FX read in
+// one place. Signal flow per drum: voice -> per-part EQ -> per-part
+// comp -> picked output bus.
+class MixFxPanel : public juce::Component
+{
+public:
+    std::function<void()> onChanged;
+
+    MixFxPanel (TrapboxProcessor& p) : processor (p)
+    {
+        title.setText ("MIX FX", juce::dontSendNotification);
+        title.setFont (juce::Font (13.0f).boldened());
+        title.setInterceptsMouseClicks (false, false);
+        addAndMakeVisible (title);
+        powerBtn.setButtonText ("POWER");
+        powerBtn.setClickingTogglesState (true);
+        powerBtn.setToggleState (! processor.getMixFxBypass(), juce::dontSendNotification);
+        powerBtn.onClick = [this]
+        {
+            processor.setMixFxBypass (! powerBtn.getToggleState());
+            if (onChanged != nullptr) onChanged();
+        };
+        addAndMakeVisible (powerBtn);
+        for (int ch = 0; ch < 8; ++ch)
+        {
+            auto& r = rows[ch];
+            r.name.setText (kChannelNames[ch], juce::dontSendNotification);
+            r.name.setFont (juce::Font (12.0f).boldened());
+            r.name.setInterceptsMouseClicks (false, false);
+            addAndMakeVisible (r.name);
+            r.bus.setFont (juce::Font (11.0f));
+            r.bus.setInterceptsMouseClicks (false, false);
+            addAndMakeVisible (r.bus);
+            auto setup = [this] (juce::Slider& s, juce::Label& l, const char* t)
+            {
+                s.setSliderStyle (juce::Slider::LinearHorizontal);
+                s.setTextBoxStyle (juce::Slider::TextBoxRight, false, 48, 14);
+                s.setColour (juce::Slider::thumbColourId, juce::Colour (0xFFFF7A1A));
+                addAndMakeVisible (s);
+                l.setText (t, juce::dontSendNotification);
+                l.setFont (juce::Font (10.0f));
+                l.setInterceptsMouseClicks (false, false);
+                addAndMakeVisible (l);
+            };
+            setup (r.lp, r.lpL, "LP");
+            setup (r.hp, r.hpL, "HP");
+            setup (r.thr, r.thrL, "THR");
+            setup (r.rat, r.ratL, "RAT");
+            r.lpA = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (
+                processor.getApvts(), "fxlp" + juce::String (ch), r.lp);
+            r.hpA = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (
+                processor.getApvts(), "fxhp" + juce::String (ch), r.hp);
+            r.thrA = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (
+                processor.getApvts(), "fxthr" + juce::String (ch), r.thr);
+            r.ratA = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (
+                processor.getApvts(), "fxrat" + juce::String (ch), r.rat);
+        }
+        refresh();
+    }
+
+    void refresh()
+    {
+        powerBtn.setToggleState (! processor.getMixFxBypass(), juce::dontSendNotification);
+        for (int ch = 0; ch < 8; ++ch)
+            rows[ch].bus.setText (kOutputNames[processor.getOutputBus (ch)],
+                                  juce::dontSendNotification);
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        g.fillAll (juce::Colour (0xFF222222));
+        g.setColour (juce::Colour (0xFF555555));
+        g.drawRect (getLocalBounds(), 1);
+    }
+
+    void resized() override
+    {
+        title.setBounds (10, 6, 80, 20);
+        powerBtn.setBounds (getWidth() - 90, 5, 80, 22);
+        for (int ch = 0; ch < 8; ++ch)
+        {
+            auto& r = rows[ch];
+            int y = 32 + ch * 30;
+            r.name.setBounds (8, y, 48, 20);
+            r.bus.setBounds (58, y, 74, 20);
+            int x = 136;
+            auto place = [&x, y] (juce::Label& l, juce::Slider& s)
+            {
+                l.setBounds (x, y + 2, 24, 16);
+                s.setBounds (x + 24, y, 68, 20);
+                x += 96;
+            };
+            place (r.lpL, r.lp);
+            place (r.hpL, r.hp);
+            place (r.thrL, r.thr);
+            place (r.ratL, r.rat);
+        }
+    }
+
+private:
+    struct Row
+    {
+        juce::Label name, bus, lpL, hpL, thrL, ratL;
+        juce::Slider lp, hp, thr, rat;
+        std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> lpA, hpA, thrA, ratA;
+    };
+    TrapboxProcessor& processor;
+    juce::Label title;
+    juce::TextButton powerBtn;
+    std::array<Row, 8> rows;
+};
+
+// v12 channel reorder grip: drag a channel's row up or down. The
+// order is display only — the drum sound, MIDI note, and bus stay
+// with the channel. Style matches the SimpleDAW track reorder grip.
+class ReorderGrip : public juce::Component
+{
+public:
+    std::function<void (int)> onDragToRow; // target display row
+    int channel = -1;
+
+    void paint (juce::Graphics& g) override
+    {
+        g.setColour (juce::Colour (0xFF777777));
+        for (int i = 0; i < 3; ++i)
+        {
+            g.fillEllipse (1.0f, (float) (getHeight() / 2 - 6 + i * 6), 3.0f, 3.0f);
+            g.fillEllipse (5.0f, (float) (getHeight() / 2 - 6 + i * 6), 3.0f, 3.0f);
+        }
+    }
+
+    void mouseDrag (const juce::MouseEvent& e) override
+    {
+        auto* parent = getParentComponent();
+        if (parent == nullptr) return;
+        auto p = parent->getLocalPoint (this, e.getPosition());
+        int row = juce::jlimit (0, 7, (p.y - 118) / 42);
+        if (onDragToRow != nullptr) onDragToRow (row);
     }
 };
 
@@ -1845,7 +3656,9 @@ public:
     using ComboBoxAttachment = juce::AudioProcessorValueTreeState::ComboBoxAttachment;
 
     TrapboxEditor (TrapboxProcessor& p)
-        : AudioProcessorEditor (p), processor (p)
+        : AudioProcessorEditor (p), processor (p),
+          strip808 (p, 42, 14, false), fullRollStrip (p, 56, 22, true),
+          mixFxPanel (p), stepMenu (p)
     {
         // NOTE: setSize() is called at the END of this constructor, not here.
         // setSize triggers resized() at once, and resized() touches the step
@@ -1870,7 +3683,25 @@ public:
         masterAttachment = std::make_unique<SliderAttachment> (processor.apvts, "master", masterSlider);
 
         clearButton.setButtonText ("CLEAR");
-        clearButton.onClick = [this] { processor.clearPattern(); refreshSteps(); };
+        // v11: CLEAR asks first — one click never wipes the pattern.
+        // First click arms it (SURE? + red); a second click within
+        // 3 s clears; otherwise the timer disarms it.
+        clearButton.onClick = [this]
+        {
+            if (frozen) return;
+            if (! clearArmed)
+            {
+                clearArmed = true;
+                clearArmedAt = juce::Time::getMillisecondCounter();
+                clearButton.setButtonText ("SURE?");
+                clearButton.setColour (juce::TextButton::buttonColourId,
+                                       juce::Colour (0xFFC0392B));
+                return;
+            }
+            disarmClear();
+            processor.clearPattern();
+            refreshSteps();
+        };
         addAndMakeVisible (clearButton);
 
         freezeButton.setButtonText ("FREEZE");
@@ -2023,14 +3854,22 @@ public:
                     updateStepColour (ch, s);
                     updatePatternButton (ch);
                 };
-                // v8: wheel on a step changes its velocity (5% a notch).
+                // v12: right-click opens the step menu — it never
+                // deletes a step. (v11 deleted the step directly;
+                // the click model now says single-click toggles.)
+                b->onRightClick = [this, ch, s]
+                {
+                    if (frozen) return;
+                    showStepMenu (ch, s);
+                };
+                // v11: wheel on a step changes its velocity (10% a notch).
                 // Off steps ignore the wheel — a velocity needs a hit.
                 b->onVelocityWheel = [this, ch, s] (int dir)
                 {
                     if (frozen) return;
                     if (! processor.pattern[ch][s]) return;
                     processor.setStepVelocity (ch, s,
-                        processor.getStepVelocity (ch, s) + (float) dir * 0.05f);
+                        processor.getStepVelocity (ch, s) + (float) dir * 0.10f);
                     stepButtons[ch][s]->setVelocity (processor.getStepVelocity (ch, s));
                 };
                 addAndMakeVisible (b.get());
@@ -2062,13 +3901,25 @@ public:
                     if (processor.hasSample (ch, sl))
                         processor.triggerPreview (ch, sl);
                 };
+                // v11: right-click a filled box asks first (inline
+                // Delete menu) — it never deletes on its own. An empty
+                // box has nothing to delete, so it stays silent.
+                b->onRightClick = [this, ch, sl]
+                {
+                    if (frozen) return;
+                    if (! processor.hasSample (ch, sl)) return;
+                    showDeleteMenu (sampleSlotButtons[ch][sl].get(), [this, ch, sl]
+                    {
+                        if (frozen) return;
+                        processor.clearSample (ch, sl);
+                        refreshSampleSlots();
+                    });
+                };
+                // v11: drop N files and they fill slots in order from
+                // this box (10 snares on box 1 fill boxes 1-10).
                 b->onDropFiles = [this, ch, sl] (const juce::StringArray& files)
                 {
-                    for (auto& f : files)
-                    {
-                        if (processor.loadSampleFromFile (ch, sl, juce::File (f)))
-                            break; // first readable file wins
-                    }
+                    processor.loadSamplesIntoSlots (ch, sl, files);
                     refreshSampleSlots();
                 };
                 addAndMakeVisible (b.get());
@@ -2077,13 +3928,118 @@ public:
             }
         }
 
+        // v12 808 lane header controls.
+        label808.setText ("808", juce::dontSendNotification);
+        label808.setFont (juce::Font (13.0f).boldened());
+        addAndMakeVisible (label808);
+        static const char* rootNames[12] = { "C", "C#", "D", "D#", "E", "F",
+                                             "F#", "G", "G#", "A", "A#", "B" };
+        for (int i = 0; i < 12; ++i)
+            scaleRootBox.addItem (rootNames[i], i + 1);
+        scaleRootBox.setSelectedId (processor.get808ScaleRoot() + 1, juce::dontSendNotification);
+        scaleRootBox.onChange = [this]
+        {
+            processor.set808Scale (scaleRootBox.getSelectedId() - 1, processor.get808ScaleType());
+            refresh808();
+        };
+        addAndMakeVisible (scaleRootBox);
+        scaleTypeBox.addItem ("Major", 1);
+        scaleTypeBox.addItem ("Minor", 2);
+        scaleTypeBox.setSelectedId (processor.get808ScaleType() + 1, juce::dontSendNotification);
+        scaleTypeBox.onChange = [this]
+        {
+            processor.set808Scale (processor.get808ScaleRoot(), scaleTypeBox.getSelectedId() - 1);
+            refresh808();
+        };
+        addAndMakeVisible (scaleTypeBox);
+        divesButton.setButtonText ("DIVES");
+        divesButton.setClickingTogglesState (true);
+        divesButton.setToggleState (processor.get808DivesOn(), juce::dontSendNotification);
+        divesButton.setTooltip ("Turn the 808 dive handles off — the left handle only trims the start");
+        divesButton.onClick = [this]
+        {
+            processor.set808DivesOn (divesButton.getToggleState());
+            refresh808();
+        };
+        addAndMakeVisible (divesButton);
+        octaveMinusButton.setButtonText ("-");
+        octaveMinusButton.onClick = [this]
+        {
+            processor.set808OctaveView (processor.get808OctaveView() - 1);
+            refresh808();
+        };
+        addAndMakeVisible (octaveMinusButton);
+        octavePlusButton.setButtonText ("+");
+        octavePlusButton.onClick = [this]
+        {
+            processor.set808OctaveView (processor.get808OctaveView() + 1);
+            refresh808();
+        };
+        addAndMakeVisible (octavePlusButton);
+        octaveLabel808.setFont (juce::Font (11.0f));
+        addAndMakeVisible (octaveLabel808);
+        collapse808Button.setButtonText ("^");
+        collapse808Button.setTooltip ("Hide the 808 strip");
+        collapse808Button.onClick = [this] { toggle808Strip(); };
+        addAndMakeVisible (collapse808Button);
+        fullRollButton.setButtonText ("FULL ROLL");
+        fullRollButton.onClick = [this] { openFullRoll(); };
+        addAndMakeVisible (fullRollButton);
+        drag808Button.setButtonText ("DRAG 808");
+        drag808Button.setTooltip ("Drag onto a Studio One track to drop the 808 lane as MIDI");
+        drag808Button.onDragStart = [this] { start808Drag(); };
+        addAndMakeVisible (drag808Button);
+        mixFxButton.setButtonText ("MIX FX");
+        mixFxButton.setTooltip ("EQ and compression for each drum part");
+        mixFxButton.onClick = [this] { showMixFxPanel(); };
+        addAndMakeVisible (mixFxButton);
+        stripToggleButton.setButtonText ("808");
+        stripToggleButton.setClickingTogglesState (true);
+        stripToggleButton.setToggleState (true, juce::dontSendNotification);
+        stripToggleButton.setTooltip ("Show or hide the 808 lane");
+        stripToggleButton.onClick = [this] { toggle808Strip(); };
+        addAndMakeVisible (stripToggleButton);
+
+        // v12 docked 808 strip (shows on startup) + full roll overlay.
+        strip808.onChanged = [this] { refresh808(); };
+        strip808.onNoteMenu = [this] (int step) { show808NoteMenu (step); };
+        addAndMakeVisible (strip808);
+        fullRollStrip.onChanged = [this] { refresh808(); };
+        fullRollStrip.onNoteMenu = [this] (int step) { show808NoteMenu (step); };
+        fullRollOverlay.addAndMakeVisible (fullRollStrip);
+        fullRollCloseButton.setButtonText ("X");
+        fullRollCloseButton.onClick = [this] { closeFullRoll(); };
+        fullRollOverlay.addAndMakeVisible (fullRollCloseButton);
+        addAndMakeVisible (fullRollOverlay);
+        fullRollOverlay.setVisible (false);
+
+        // v12 Mix FX panel (closed on open) + step menu.
+        mixFxPanel.onChanged = [this] { refresh808(); };
+        addAndMakeVisible (mixFxPanel);
+        mixFxPanel.setVisible (false);
+        stepMenu.onChanged = [this] { refreshSteps(); refresh808(); };
+        stepMenu.onClose = [this] { stepMenu.setVisible (false); };
+        addAndMakeVisible (stepMenu);
+        stepMenu.setVisible (false);
+
+        // v12 channel reorder grips.
+        for (int ch = 0; ch < kNumChannels; ++ch)
+        {
+            auto g = std::make_unique<ReorderGrip>();
+            g->channel = ch;
+            g->onDragToRow = [this, ch] (int row) { moveChannelToRow (ch, row); };
+            addAndMakeVisible (g.get());
+            reorderGrips[ch] = std::move (g);
+        }
+
         refreshSteps();
         refreshSampleSlots();
+        refresh808();
         showPage (false);
         updateSlotButtons();
         lastSeenSlot = processor.getCurrentSlot();
         startTimer (100); // pick up slot switches from MIDI trigger notes
-        setSize (1120, 468);
+        setSize (1120, 600);
     }
 
     void paint (juce::Graphics& g) override
@@ -2093,6 +4049,12 @@ public:
         g.fillAll (juce::Colour (0xFF1B1B1B));
         g.setColour (juce::Colour (0xFFFF7A1A));
         g.fillRect (0, 0, getWidth(), 3);
+        // v12: a divider line separates the drum grid from the 808 lane.
+        if (strip808Open)
+        {
+            g.setColour (juce::Colour (0xFF333333));
+            g.drawLine (0.0f, 455.0f, (float) getWidth(), 455.0f, 1.0f);
+        }
     }
 
     void resized() override
@@ -2113,11 +4075,18 @@ public:
         midiDragButton.setBounds (860, 72, 110, 30);
         clearButton.setBounds (980, 72, 90, 30);
         freezeButton.setBounds (700, 72, 90, 30);
+        mixFxButton.setBounds (570, 72, 120, 30);
+        stripToggleButton.setBounds (800, 72, 56, 30);
         volHeader.setBounds (993, 100, 80, 16);
 
-        for (int ch = 0; ch < kNumChannels; ++ch)
+        // v12: rows lay out in the channel order — a dragged channel
+        // moves its whole row (label, output, pattern, steps, mute,
+        // volume, sample boxes, grip).
+        for (int disp = 0; disp < kNumChannels; ++disp)
         {
-            int y = 118 + ch * 42;
+            int ch = processor.channelOrder[disp];
+            int y = 118 + disp * 42;
+            reorderGrips[ch]->setBounds (1, y + 6, 9, 28);
             labels[ch].setBounds (10, y, 50, 40);
             outputBoxes[ch].setBounds (62, y, 120, 40);
             patternButtons[ch].setBounds (184, y, 88, 40);
@@ -2130,6 +4099,24 @@ public:
                 if (sampleSlotButtons[ch][sl] != nullptr)
                     sampleSlotButtons[ch][sl]->setBounds (280 + sl * 42, y, 40, 40);
         }
+
+        // v12 808 header + docked strip, below the divider.
+        label808.setBounds (10, 458, 40, 24);
+        scaleRootBox.setBounds (56, 458, 64, 24);
+        scaleTypeBox.setBounds (124, 458, 76, 24);
+        divesButton.setBounds (210, 458, 70, 24);
+        octaveMinusButton.setBounds (292, 458, 28, 24);
+        octavePlusButton.setBounds (324, 458, 28, 24);
+        octaveLabel808.setBounds (356, 458, 50, 24);
+        fullRollButton.setBounds (770, 458, 80, 24);
+        drag808Button.setBounds (860, 458, 110, 24);
+        collapse808Button.setBounds (1080, 458, 30, 24);
+        strip808.setBounds (280, 484, strip808.stripWidth(), strip808.stripHeight());
+        // Full roll overlay + Mix FX panel.
+        fullRollOverlay.setBounds (80, 130, 960, 200);
+        fullRollCloseButton.setBounds (920, 6, 30, 22);
+        fullRollStrip.setBounds (10, 36, fullRollStrip.stripWidth(), fullRollStrip.stripHeight());
+        mixFxPanel.setBounds (596, 40, 524, 272);
     }
 
     void refreshSteps()
@@ -2164,6 +4151,8 @@ public:
     // editor cannot be told directly — poll the current slot instead.
     // v6: also poll the quantized-start wait, so PLAY reads WAIT
     // while the pattern waits for the next DAW beat.
+    // v11: also disarm CLEAR — an armed CLEAR that is not confirmed
+    // within 3 s goes back to plain CLEAR.
     void timerCallback() override
     {
         if (processor.getCurrentSlot() != lastSeenSlot)
@@ -2171,10 +4160,43 @@ public:
 
         processor.reclaimRetiredSamples();
 
+        if (clearArmed
+            && juce::Time::getMillisecondCounter() - clearArmedAt > 3000)
+            disarmClear();
+
+        // v12: keep the Mix FX bus labels in step with the output
+        // pickers, and close the step menu / Mix FX panel once the
+        // mouse has left both the control and the thing that opened
+        // it. The full roll only closes on its own X button.
+        mixFxPanel.refresh();
+        if (stepMenu.isVisible() && ! stepMenu.isMouseOver (true))
+        {
+            bool overSource = false;
+            if (! stepMenuIs808 && stepMenuChannel >= 0 && stepMenuStep >= 0)
+                overSource = stepButtons[stepMenuChannel][stepMenuStep]->isMouseOver (true);
+            else if (stepMenuIs808 && stepMenuStep >= 0)
+                overSource = strip808.isMouseOver (true) || fullRollStrip.isMouseOver (true);
+            if (! overSource)
+                stepMenu.setVisible (false);
+        }
+        if (mixFxPanel.isVisible()
+            && ! mixFxPanel.isMouseOver (true)
+            && ! mixFxButton.isMouseOver (true))
+            mixFxPanel.setVisible (false);
+
         juce::String want = processor.isWaitingForBeat() ? "WAIT"
             : processor.getPlayingState() ? "STOP" : "PLAY";
         if (playButton.getButtonText() != want)
             playButton.setButtonText (want);
+    }
+
+    // v11: CLEAR back to its resting state (plain text, panel grey).
+    void disarmClear()
+    {
+        clearArmed = false;
+        clearButton.setButtonText ("CLEAR");
+        clearButton.setColour (juce::TextButton::buttonColourId,
+                               juce::Colour (0xFF2A2A2A));
     }
 
     void updatePatternButton (int ch)
@@ -2198,6 +4220,9 @@ public:
     void setFrozen (bool f)
     {
         frozen = f;
+        // v11: freezing also disarms CLEAR — an armed CLEAR must not
+        // survive into a state where the button is disabled.
+        disarmClear();
         freezeButton.setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xFFC0392B));
         freezeButton.setColour (juce::TextButton::buttonColourId,
                                 f ? juce::Colour (0xFFC0392B) : juce::Colour (0xFF2A2A2A));
@@ -2457,6 +4482,124 @@ public:
                 { file.getFullPathName() }, false, this);
     }
 
+    // v12: write the 808 lane to a temp .mid file and drag it.
+    void start808Drag()
+    {
+        auto file = processor.write808MidiFile();
+        if (file.existsAsFile())
+            juce::DragAndDropContainer::performExternalDragDropOfFiles (
+                { file.getFullPathName() }, false, this);
+    }
+
+    // v12: refresh the 808 strip, the full roll, the scale/octave
+    // readouts, and the Mix FX bus labels after any 808 or routing
+    // change (including a state load).
+    void refresh808()
+    {
+        scaleRootBox.setSelectedId (processor.get808ScaleRoot() + 1, juce::dontSendNotification);
+        scaleTypeBox.setSelectedId (processor.get808ScaleType() + 1, juce::dontSendNotification);
+        divesButton.setToggleState (processor.get808DivesOn(), juce::dontSendNotification);
+        octaveLabel808.setText ("Oct " + juce::String (processor.get808OctaveView()),
+                                juce::dontSendNotification);
+        strip808.refresh();
+        fullRollStrip.refresh();
+        mixFxPanel.refresh();
+    }
+
+    // v12: right-click a drum step opens the step menu above it.
+    void showStepMenu (int ch, int s)
+    {
+        stepMenuChannel = ch;
+        stepMenuStep = s;
+        stepMenuIs808 = false;
+        stepMenu.showDrum (ch, s);
+        int bx = stepButtons[ch][s]->getX();
+        int by = stepButtons[ch][s]->getY();
+        int w = 180, h = 34;
+        int x = juce::jlimit (0, getWidth() - w, bx + 20 - w / 2);
+        int y = by - h - 10;
+        if (y < 0) y = stepButtons[ch][s]->getBottom() + 10;
+        stepMenu.setBounds (x, y, w, h);
+        stepMenu.toFront (true);
+    }
+
+    // v12: right-click an 808 note opens the note menu above it.
+    void show808NoteMenu (int step)
+    {
+        stepMenuChannel = -1;
+        stepMenuStep = step;
+        stepMenuIs808 = true;
+        stepMenu.showNote808 (step);
+        auto b = strip808.blockFor (step);
+        auto sp = strip808.getPosition();
+        int w = 220, h = 220;
+        int x = juce::jlimit (0, getWidth() - w, sp.x + b.getCentreX() - w / 2);
+        int y = sp.y - h - 10;
+        if (y < 0) y = sp.y + strip808.getHeight() + 10;
+        stepMenu.setBounds (x, y, w, h);
+        stepMenu.toFront (true);
+    }
+
+    // v12: drag a channel's grip to move its row up or down. The
+    // order is display only — the drum sound, MIDI note, and bus
+    // stay with the channel.
+    void moveChannelToRow (int ch, int targetRow)
+    {
+        int cur = -1;
+        for (int i = 0; i < kNumChannels; ++i)
+            if (processor.channelOrder[i] == ch) cur = i;
+        if (cur < 0 || cur == targetRow) return;
+        int tmp = processor.channelOrder[cur];
+        if (targetRow > cur)
+            for (int i = cur; i < targetRow; ++i)
+                processor.channelOrder[i] = processor.channelOrder[i + 1];
+        else
+            for (int i = cur; i > targetRow; --i)
+                processor.channelOrder[i] = processor.channelOrder[i - 1];
+        processor.channelOrder[targetRow] = tmp;
+        resized();
+        repaint();
+    }
+
+    // v12: show or hide the 808 lane. The strip shows on startup.
+    void toggle808Strip()
+    {
+        strip808Open = ! strip808Open;
+        stripToggleButton.setToggleState (strip808Open, juce::dontSendNotification);
+        label808.setVisible (strip808Open);
+        scaleRootBox.setVisible (strip808Open);
+        scaleTypeBox.setVisible (strip808Open);
+        divesButton.setVisible (strip808Open);
+        octaveMinusButton.setVisible (strip808Open);
+        octavePlusButton.setVisible (strip808Open);
+        octaveLabel808.setVisible (strip808Open);
+        collapse808Button.setVisible (strip808Open);
+        fullRollButton.setVisible (strip808Open);
+        drag808Button.setVisible (strip808Open);
+        strip808.setVisible (strip808Open);
+        if (! strip808Open) closeFullRoll();
+        setSize (1120, strip808Open ? 600 : 468);
+    }
+
+    void openFullRoll()
+    {
+        fullRollOverlay.setVisible (true);
+        fullRollOverlay.toFront (true);
+        fullRollStrip.refresh();
+    }
+
+    void closeFullRoll()
+    {
+        fullRollOverlay.setVisible (false);
+    }
+
+    void showMixFxPanel()
+    {
+        mixFxPanel.setVisible (true);
+        mixFxPanel.toFront (true);
+        mixFxPanel.refresh();
+    }
+
     // v8: the step button paints its own fill from its velocity, so
     // this just syncs the velocity and repaints.
     void updateStepColour (int ch, int s)
@@ -2467,6 +4610,11 @@ public:
     }
 
 private:
+    // v12 members first: the init list constructs them in this order.
+    Strip808 strip808;
+    Strip808 fullRollStrip;
+    MixFxPanel mixFxPanel;
+    StepMenuPopup stepMenu;
     TrapboxProcessor& processor;
     juce::Label volHeader, slotLabel, slotHint, syncLabel;
     juce::ComboBox syncBox;
@@ -2481,6 +4629,9 @@ private:
     PatternListPopup samplePopup;
     int samplePopupChannel = -1;
     bool frozen = false;
+    // v11: CLEAR arm state — first click arms, second click clears.
+    bool clearArmed = false;
+    juce::uint32 clearArmedAt = 0;
     juce::Slider bpmSlider, masterSlider;
     std::array<juce::TextButton, kNumChannels> labels;
     std::array<PatternButton, kNumChannels> patternButtons;
@@ -2495,6 +4646,18 @@ private:
     std::array<std::unique_ptr<ButtonAttachment>, kNumChannels> muteAttachments;
     std::array<std::unique_ptr<SliderAttachment>, kNumChannels> volAttachments;
     std::array<std::unique_ptr<ComboBoxAttachment>, kNumChannels> outAttachments;
+    // v12 808 lane + Mix FX + step menu + reorder.
+    juce::Component fullRollOverlay;
+    juce::TextButton fullRollCloseButton;
+    juce::Label label808, octaveLabel808;
+    juce::ComboBox scaleRootBox, scaleTypeBox;
+    juce::TextButton divesButton, octaveMinusButton, octavePlusButton;
+    juce::TextButton collapse808Button, fullRollButton, mixFxButton, stripToggleButton;
+    MidiDragButton drag808Button;
+    std::array<std::unique_ptr<ReorderGrip>, kNumChannels> reorderGrips;
+    bool strip808Open = true;
+    int stepMenuChannel = -1, stepMenuStep = -1;
+    bool stepMenuIs808 = false;
 };
 
 juce::AudioProcessorEditor* TrapboxProcessor::createEditor()
@@ -2553,6 +4716,73 @@ void TrapboxProcessor::setStateInformation (const void* data, int size)
                 }
             }
             currentSlot = 0;
+        }
+
+        // v12: the 808 lane, drum splits, scale, octave view, Dives,
+        // channel order. Old sessions have no 808 element: the lane
+        // starts empty and the defaults stand.
+        if (auto* e808 = xml->getChildByName ("808"))
+        {
+            scaleRoot = juce::jlimit (0, 11, e808->getIntAttribute ("scaleRoot", 0));
+            scaleType = juce::jlimit (0, 1, e808->getIntAttribute ("scaleType", 1));
+            octaveView = juce::jlimit (0, 8, e808->getIntAttribute ("octaveView", 2));
+            divesOn = e808->getIntAttribute ("divesOn", 1) != 0;
+            juce::StringArray orderParts;
+            orderParts.addTokens (e808->getStringAttribute ("order", ""), ",", "");
+            if (orderParts.size() == kNumChannels)
+            {
+                bool seen[8] = {};
+                bool ok = true;
+                for (int i = 0; i < kNumChannels; ++i)
+                {
+                    int v = orderParts[i].getIntValue();
+                    if (v < 0 || v >= kNumChannels || seen[v]) { ok = false; break; }
+                    seen[v] = true;
+                    channelOrder[i] = v;
+                }
+                if (! ok)
+                    for (int i = 0; i < kNumChannels; ++i) channelOrder[i] = i;
+            }
+            for (int sl = 0; sl < kNumSlots; ++sl)
+            {
+                for (int ch = 0; ch < kNumChannels; ++ch)
+                {
+                    juce::StringArray parts;
+                    parts.addTokens (e808->getStringAttribute (
+                        "d" + juce::String (sl) + "ch" + juce::String (ch)), ",", "");
+                    for (int s = 0; s < kNumSteps && s < parts.size(); ++s)
+                        slotDrumSplit[sl][ch][s] = juce::jlimit (0, 3, parts[s].getIntValue());
+                }
+                juce::StringArray steps;
+                steps.addTokens (e808->getStringAttribute ("s" + juce::String (sl)), ";", "");
+                for (int s = 0; s < kNumSteps && s < steps.size(); ++s)
+                {
+                    juce::StringArray f;
+                    f.addTokens (steps[s], ",", "");
+                    if (f.size() < 12) continue;
+                    Note808 n;
+                    n.on = f[0].getIntValue() != 0;
+                    n.midi = juce::jlimit (12, 108, f[1].getIntValue());
+                    n.offScale = f[2].getIntValue() != 0;
+                    n.lengthSteps = juce::jlimit (0.05f, 5.0f, f[3].getFloatValue());
+                    n.dive = juce::jlimit (-12, 12, f[4].getIntValue());
+                    n.diveTimeMs = juce::jlimit (1.0f, 500.0f, f[5].getFloatValue());
+                    n.attack = juce::jlimit (0.001f, 2.0f, f[6].getFloatValue());
+                    n.decay = juce::jlimit (0.001f, 5.0f, f[7].getFloatValue());
+                    n.sustain = juce::jlimit (0.0f, 1.0f, f[8].getFloatValue());
+                    n.release = juce::jlimit (0.001f, 5.0f, f[9].getFloatValue());
+                    n.startTrim = juce::jlimit (0.0f, 0.9f, f[10].getFloatValue());
+                    n.split = juce::jlimit (0, 3, f[11].getIntValue());
+                    slot808[sl][s] = n;
+                }
+            }
+            // The live view follows the current slot.
+            int cur = juce::jlimit (0, kNumSlots - 1, currentSlot);
+            for (int s = 0; s < kNumSteps; ++s)
+                note808[s] = slot808[cur][s];
+            for (int ch = 0; ch < kNumChannels; ++ch)
+                for (int s = 0; s < kNumSteps; ++s)
+                    drumSplit[ch][s] = slotDrumSplit[cur][ch][s];
         }
 
         // v7: custom presets. Old sessions have no CUSTOMS: the lists
@@ -2647,6 +4877,7 @@ void TrapboxProcessor::setStateInformation (const void* data, int size)
         {
             ed->refreshSteps();
             ed->refreshSampleSlots();
+            ed->refresh808(); // v12: 808 lane, scale, channel order
         }
     }
 }
