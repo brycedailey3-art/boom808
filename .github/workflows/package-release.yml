@@ -1,0 +1,36 @@
+name: Package Trapbox v12 Release
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'Build workflow run ID to package'
+        required: true
+permissions:
+  contents: write
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download Windows build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: Trapbox-windows-latest
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: pkg
+      - name: Build release zip
+        run: |
+          ls -R pkg
+          mkdir -p "Trapbox v12.vst3"
+          cp -r pkg/Contents "Trapbox v12.vst3/"
+          zip -r trapbox-v12.zip "Trapbox v12.vst3" "Install Trapbox.bat"
+          ls -l trapbox-v12.zip
+          sha256sum trapbox-v12.zip
+          unzip -l trapbox-v12.zip
+      - name: Create release v12
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete v12 --yes --cleanup-tag || true
+          gh release create v12 trapbox-v12.zip --title "Trapbox v12" --notes "Trapbox v12: 808 melody lane (docked piano-roll strip, two handles per note, Studio One style glide, Drag 808 MIDI export), step menu with Split, channel reorder, Mix FX side panel (per-part EQ + comp, master bypass), right-click opens the step menu instead of deleting."
