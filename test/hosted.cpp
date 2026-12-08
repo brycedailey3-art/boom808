@@ -1,4 +1,4 @@
-// Hosted proof for the built Trapbox v10.vst3.
+// Hosted proof for the built Trapbox v12.vst3.
 // Loads the plugin through VST3PluginFormat (the way Studio One loads
 // it), enables all 9 output buses, and proves the pitch-class slot
 // trigger reaches the processor: MIDI note 21 (A) turns PLAY on (the
@@ -9,7 +9,7 @@
 // is proven in-process by the harness; this proves the built binary.
 // Then it opens the editor and saves a direct snapshot as proof the
 // UI exists at the right size.
-// Usage: trapbox-hosted "<path to Trapbox v10.vst3>" <proof.png>
+// Usage: trapbox-hosted "<path to Trapbox v12.vst3>" <proof.png>
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <juce_gui_basics/juce_gui_basics.h>
@@ -109,8 +109,8 @@ public:
             return;
         }
         std::printf ("FOUND: %s\n", descs[0]->name.toRawUTF8());
-        check (descs[0]->name == "Trapbox v10", "the built plugin is named Trapbox v10");
-        check (descs[0]->version == "10.0.0", "the built plugin is version 10.0.0");
+        check (descs[0]->name == "Trapbox v12", "the built plugin is named Trapbox v12");
+        check (descs[0]->version == "12.0.0", "the built plugin is version 12.0.0");
 
         juce::String error;
         instance = format.createInstanceFromDescription (*descs[0], kSr, kBlock, error);
@@ -186,7 +186,7 @@ public:
         instance->setPlayHead (&ph);
         double ppq = 0.0;
 
-        // Note 43 is a G: inert in v10, PLAY stays off, silence.
+        // Note 43 is a G: inert, PLAY stays off, silence.
         {
             auto peaks = renderTrigger (*instance, ph, ppq, 43, 100);
             check (getPlayingParam (*instance) == 0.0f, "note 43 (G) leaves PLAY off");
@@ -261,8 +261,8 @@ public:
         if (editor != nullptr)
         {
             std::printf ("EDITOR: %d x %d\n", editor->getWidth(), editor->getHeight());
-            check (editor->getWidth() == 1120 && editor->getHeight() == 468,
-                   "editor is 1120x468");
+            check (editor->getWidth() == 1120 && editor->getHeight() == 600,
+                   "editor is 1120x600");
             // Offscreen paint of the whole editor tree. A plain
             // createComponentSnapshot comes out blank for a hosted VST3
             // view on Linux; paintEntireComponent paints the JUCE
