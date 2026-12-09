@@ -1,4 +1,4 @@
-name: Package Trapbox v12 Release
+name: Package Trapbox v13 Release
 on:
   workflow_dispatch:
     inputs:
@@ -22,15 +22,15 @@ jobs:
       - name: Build release zip
         run: |
           ls -R pkg
-          mkdir -p "Trapbox v12.vst3"
-          cp -r pkg/Contents "Trapbox v12.vst3/"
-          zip -r trapbox-v12.zip "Trapbox v12.vst3" "Install Trapbox.bat"
-          ls -l trapbox-v12.zip
-          sha256sum trapbox-v12.zip
-          unzip -l trapbox-v12.zip
-      - name: Create release v12
+          mkdir -p "Trapbox v13.vst3"
+          cp -r pkg/Contents "Trapbox v13.vst3/"
+          zip -r trapbox-v13.zip "Trapbox v13.vst3" "Install Trapbox.bat"
+          ls -l trapbox-v13.zip
+          sha256sum trapbox-v13.zip
+          unzip -l trapbox-v13.zip
+      - name: Create release v13
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release delete v12 --yes --cleanup-tag || true
-          gh release create v12 trapbox-v12.zip --title "Trapbox v12" --notes "Trapbox v12: 808 melody lane (docked piano-roll strip, two handles per note, Studio One style glide, Drag 808 MIDI export), step menu with Split, channel reorder, Mix FX side panel (per-part EQ + comp, master bypass), right-click opens the step menu instead of deleting."
+          gh release delete v13 --yes --cleanup-tag || true
+          gh release create v13 trapbox-v13.zip --title "Trapbox v13" --notes "Trapbox v13: 808 lane UI rework — the strip shares the sequencer grid and background, small subtle handles on hover/selection, note-menu ADSR labels fixed, bottom-row note paints fully."
