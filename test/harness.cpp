@@ -1,4 +1,4 @@
-// Trapbox v12 harness: a fake DAW playhead drives the processor
+// Trapbox v13 harness: a fake DAW playhead drives the processor
 // through processBlock, and the tests listen to the output to prove the
 // behaviours: quantized start boundaries, pause freeze + resume resync,
 // custom presets, the Samples tab (load, 30 s cut, pick, preview,
@@ -381,7 +381,7 @@ static int testEditor()
         check (runs == 6, "editor: 6 slot buttons A-F in the top row");
     }
     check (nonBg > 50000, "editor: renders grid, buttons and SYNC box");
-    juce::File out ("/home/hatch/workspace/boom808-check/test/proof-ui-v12.png");
+    juce::File out ("/home/hatch/workspace/boom808-check/test/proof-ui-v13.png");
     juce::PNGImageFormat png;
     if (auto stream = out.createOutputStream())
         png.writeImageToStream (img, *stream);
@@ -404,7 +404,7 @@ static int testEditor()
                     ++nonBg2;
         std::printf ("  editor popup: non-background pixels %d (was %d)\n", nonBg2, nonBg);
         check (nonBg2 > nonBg, "editor: preset dropdown renders on hover");
-        juce::File out2 ("/home/hatch/workspace/boom808-check/test/proof-popup-v12.png");
+        juce::File out2 ("/home/hatch/workspace/boom808-check/test/proof-popup-v13.png");
         if (auto stream = out2.createOutputStream())
             png.writeImageToStream (img2, *stream);
         // v7 Samples page: load a sample, switch tabs, render again —
@@ -425,7 +425,7 @@ static int testEditor()
                     ++nonBg3;
         std::printf ("  editor samples page: non-background pixels %d\n", nonBg3);
         check (nonBg3 > 50000, "editor: samples page renders the box grid");
-        juce::File out3 ("/home/hatch/workspace/boom808-check/test/proof-samples-v12.png");
+        juce::File out3 ("/home/hatch/workspace/boom808-check/test/proof-samples-v13.png");
         if (auto stream = out3.createOutputStream())
             png.writeImageToStream (img3, *stream);
         // v7 sample picker: click the kick name, the list must draw.
@@ -531,7 +531,7 @@ static std::array<float, 9> renderMultiOut (TrapboxProcessor& proc, FakePlayHead
 static void testV9Basics()
 {
     TrapboxProcessor proc;
-    check (proc.getName() == "Trapbox v12", "v12: name is Trapbox v12");
+    check (proc.getName() == "Trapbox v13", "v13: name is Trapbox v13");
     check (proc.apvts.getParameter ("eq0") == nullptr, "v9: EQ param is gone");
     check (proc.apvts.getParameter ("out0") != nullptr, "v9: out param exists");
     check (proc.getBusCount (false) == 9, "v9: 9 output buses");
@@ -840,7 +840,7 @@ static int testEditorV9()
         return 1;
 
     // 11 combo boxes: 1 SYNC + 8 output pickers + 2 scale pickers
-    // (root + type, v12). The kick picker reads its default: its own
+    // (root + type, added in v12). The kick picker reads its default: its own
     // bus, Stereo 2 Kick.
     auto boxes = findChildren<juce::ComboBox> (ed.get());
     check (boxes.size() == 11, "v9 editor: 11 combo boxes (SYNC + 8 outputs + 2 scale)");
@@ -1458,9 +1458,9 @@ static void testMidiDragAllSlots()
 
 // (e) CLEAR arms, (8) the glass rim and fill, and the step
 // right-click menu — editor behaviours, driven with synthetic
-// events and read back from the rendered image. v12: right-click
+// events and read back from the rendered image. v13: right-click
 // opens the step menu and never deletes the step.
-static int testEditorV12()
+static int testEditorV13()
 {
     juce::ScopedJuceInitialiser_GUI gui;
     TrapboxProcessor proc;
@@ -1471,7 +1471,7 @@ static int testEditorV12()
     proc.setStepVelocity (0, 4, 1.0f);
     std::unique_ptr<juce::AudioProcessorEditor> ed (proc.createEditor());
     auto* bed = dynamic_cast<TrapboxEditor*> (ed.get());
-    check (bed != nullptr, "v12 editor: editor is a TrapboxEditor");
+    check (bed != nullptr, "v13 editor: editor is a TrapboxEditor");
     if (bed == nullptr)
         return 1;
 
@@ -1482,37 +1482,37 @@ static int testEditorV12()
         ed->paintEntireComponent (g, false);
     }
     auto steps = findChildren<StepButton> (ed.get());
-    check (steps.size() == 128, "v12 editor: 128 step buttons");
+    check (steps.size() == 128, "v13 editor: 128 step buttons");
     if (steps.size() >= 5)
     {
         auto b0 = steps[0]->getBounds();
         int cx = b0.getCentreX();
         check (img.getPixelAt (cx, b0.getY()) == juce::Colour (0xFF666666),
-               "v12 glass: rim reads on the top edge");
+               "v13 glass: rim reads on the top edge");
         check (img.getPixelAt (cx, b0.getBottom() - 2) == juce::Colour (0xFFFF7A1A),
-               "v12 glass: bottom half is orange at 50%");
+               "v13 glass: bottom half is orange at 50%");
         check (img.getPixelAt (cx, b0.getY() + 2) == juce::Colour (0xFF3A3A3A),
-               "v12 glass: top half is empty glass at 50%");
+               "v13 glass: top half is empty glass at 50%");
         auto b4 = steps[4]->getBounds();
         check (img.getPixelAt (b4.getCentreX(), b4.getY() + 2) == juce::Colour (0xFFFF7A1A),
-               "v12 glass: full glass reads orange to the top at 100%");
-        juce::File out ("/home/hatch/workspace/boom808-check/test/proof-glass-v12.png");
+               "v13 glass: full glass reads orange to the top at 100%");
+        juce::File out ("/home/hatch/workspace/boom808-check/test/proof-glass-v13.png");
         juce::PNGImageFormat png;
         if (auto stream = out.createOutputStream())
             png.writeImageToStream (img, *stream);
 
-        // v12: right-click a step opens the step menu above it and
+        // v13: right-click a step opens the step menu above it and
         // leaves the step on — it never deletes.
-        check (proc.pattern[0][0], "v12 step menu: step 0 is on");
+        check (proc.pattern[0][0], "v13 step menu: step 0 is on");
         auto c = steps[0]->getLocalBounds().getCentre();
         steps[0]->mouseDown (synthMouseRight (steps[0], c.x, c.y));
-        check (proc.pattern[0][0], "v12 step menu: right-click leaves the step on");
+        check (proc.pattern[0][0], "v13 step menu: right-click leaves the step on");
         auto menus = findChildren<StepMenuPopup> (ed.get());
         check (menus.size() == 1 && menus[0]->isVisible(),
-               "v12 step menu: the menu opens and is visible");
+               "v13 step menu: the menu opens and is visible");
         if (menus.size() == 1)
             check (menus[0]->getMode() == StepMenuPopup::Drum,
-                   "v12 step menu: drum step opens the drum menu");
+                   "v13 step menu: drum step opens the drum menu");
     }
 
     // CLEAR arms: one click leaves the pattern intact, two clear it.
@@ -1521,31 +1521,31 @@ static int testEditorV12()
     for (auto* b : clears)
         if (b->getButtonText() == "CLEAR")
             clearBtn = b;
-    check (clearBtn != nullptr, "v12 clear: CLEAR button exists");
+    check (clearBtn != nullptr, "v13 clear: CLEAR button exists");
     if (clearBtn != nullptr)
     {
         proc.setStep (0, 0, true);
-        check (proc.pattern[0][0], "v12 clear: step 0 back on for the clear test");
+        check (proc.pattern[0][0], "v13 clear: step 0 back on for the clear test");
         clearBtn->onClick();
-        check (clearBtn->getButtonText() == "SURE?", "v12 clear: first click arms (SURE?)");
-        check (proc.pattern[0][0], "v12 clear: one click leaves the pattern intact");
+        check (clearBtn->getButtonText() == "SURE?", "v13 clear: first click arms (SURE?)");
+        check (proc.pattern[0][0], "v13 clear: one click leaves the pattern intact");
         clearBtn->onClick();
-        check (! proc.pattern[0][0], "v12 clear: second click clears");
-        check (clearBtn->getButtonText() == "CLEAR", "v12 clear: button goes back to CLEAR");
+        check (! proc.pattern[0][0], "v13 clear: second click clears");
+        check (clearBtn->getButtonText() == "CLEAR", "v13 clear: button goes back to CLEAR");
         proc.setStep (0, 0, true);
         clearBtn->onClick();
-        check (clearBtn->getButtonText() == "SURE?", "v12 clear: re-arms");
+        check (clearBtn->getButtonText() == "SURE?", "v13 clear: re-arms");
         juce::Thread::sleep (3100);
         bed->timerCallback();
-        check (clearBtn->getButtonText() == "CLEAR", "v12 clear: timer disarms after 3 s");
-        check (proc.pattern[0][0], "v12 clear: timed-out arm leaves the pattern intact");
+        check (clearBtn->getButtonText() == "CLEAR", "v13 clear: timer disarms after 3 s");
+        check (proc.pattern[0][0], "v13 clear: timed-out arm leaves the pattern intact");
     }
 
-    // v12: the editor is 1120x600 with the 808 strip showing on startup.
+    // v13: the editor is 1120x600 with the 808 strip showing on startup.
     check (ed->getWidth() == 1120 && ed->getHeight() == 600,
-           "v12 editor: 1120x600 with the 808 strip");
+           "v13 editor: 1120x600 with the 808 strip");
     auto strips = findChildren<Strip808> (ed.get());
-    check (strips.size() == 1, "v12 strip: the docked strip is a direct child");
+    check (strips.size() == 1, "v13 strip: the docked strip is a direct child");
     // The full roll strip lives inside the overlay (a grandchild), so
     // it is not a direct child — find it one level down.
     Strip808* rollStrip = nullptr;
@@ -1556,45 +1556,45 @@ static int testEditorV12()
             if (auto* s = dynamic_cast<Strip808*> (c->getChildComponent (j)))
                 rollStrip = s;
     }
-    check (rollStrip != nullptr, "v12 strip: the full roll strip exists in the overlay");
+    check (rollStrip != nullptr, "v13 strip: the full roll strip exists in the overlay");
     check (rollStrip != nullptr && ! rollStrip->getParentComponent()->isVisible(),
-           "v12 strip: the full roll starts hidden");
+           "v13 strip: the full roll starts hidden");
     bool dockedVisible = strips.size() == 1 && strips[0]->isVisible();
-    check (dockedVisible, "v12 strip: the docked strip shows on startup");
+    check (dockedVisible, "v13 strip: the docked strip shows on startup");
 
-    // v12: MIX FX opens from its button and starts closed.
+    // v13: MIX FX opens from its button and starts closed.
     auto panels = findChildren<MixFxPanel> (ed.get());
     check (panels.size() == 1 && ! panels[0]->isVisible(),
-           "v12 mix fx: the panel starts closed");
+           "v13 mix fx: the panel starts closed");
     juce::TextButton* mixFxBtn = nullptr;
     for (auto* b : findChildren<juce::TextButton> (ed.get()))
         if (b->getButtonText() == "MIX FX")
             mixFxBtn = b;
-    check (mixFxBtn != nullptr, "v12 mix fx: MIX FX button exists");
+    check (mixFxBtn != nullptr, "v13 mix fx: MIX FX button exists");
     if (mixFxBtn != nullptr && panels.size() == 1)
     {
         mixFxBtn->onClick();
-        check (panels[0]->isVisible(), "v12 mix fx: the button opens the panel");
+        check (panels[0]->isVisible(), "v13 mix fx: the button opens the panel");
     }
 
-    // v12: channel reorder moves the row, not the drum.
+    // v13: channel reorder moves the row, not the drum.
     juce::TextButton* kickLabel = nullptr;
     for (auto* b : findChildren<juce::TextButton> (ed.get()))
         if (b->getButtonText() == "Kick")
             kickLabel = b;
-    check (kickLabel != nullptr, "v12 reorder: Kick label exists");
+    check (kickLabel != nullptr, "v13 reorder: Kick label exists");
     if (kickLabel != nullptr)
     {
-        check (kickLabel->getY() == 118, "v12 reorder: Kick starts on row 0");
+        check (kickLabel->getY() == 118, "v13 reorder: Kick starts on row 0");
         bed->moveChannelToRow (0, 2);
-        check (proc.channelOrder[2] == 0, "v12 reorder: Kick moves to display row 2");
-        check (kickLabel->getY() == 118 + 2 * 42, "v12 reorder: Kick row moves down");
-        check (proc.getOutputBus (0) == 1, "v12 reorder: the bus stays with the drum");
+        check (proc.channelOrder[2] == 0, "v13 reorder: Kick moves to display row 2");
+        check (kickLabel->getY() == 118 + 2 * 42, "v13 reorder: Kick row moves down");
+        check (proc.getOutputBus (0) == 1, "v13 reorder: the bus stays with the drum");
         bed->moveChannelToRow (0, 0);
-        check (proc.channelOrder[0] == 0, "v12 reorder: Kick moves back to row 0");
+        check (proc.channelOrder[0] == 0, "v13 reorder: Kick moves back to row 0");
     }
 
-    // v12: the 808 strip paints its notes — a block at the note's
+    // v13: the 808 strip paints its notes — a block at the note's
     // pitch, with a glide slope to the next note when the handle
     // reaches it. C2 sits on the bottom row (octave view 2).
     {
@@ -1609,21 +1609,210 @@ static int testEditorV12()
             juce::Graphics g (img2);
             ed->paintEntireComponent (g, false);
         }
-        // Step 0 block: x 281..386, y 570..582 (strip at 280,484).
+        // v13: the strip shares the sequencer grid — downbeat cell
+        // 0xFF3A3A3A, plain cell 0xFF242424, rim 0xFF666666, same
+        // column alignment as the drum steps (strip at 280,484).
+        check (img2.getPixelAt (300, 500) == juce::Colour (0xFF3A3A3A),
+               "v13 strip: the downbeat cell reads like a drum step");
+        check (img2.getPixelAt (420, 500) == juce::Colour (0xFF242424),
+               "v13 strip: the plain cell reads like a drum step");
+        check (img2.getPixelAt (407, 500) == juce::Colour (0xFF666666),
+               "v13 strip: the cell rim reads");
+        // Step 0 block: x 281..386, y 569..581 (strip at 280,484).
         check (img2.getPixelAt (330, 576) == juce::Colour (0xFFFF7A1A),
-               "v12 strip: the C2 block paints orange");
-        // Step 4 block (G2): x 449..489, y 519..531.
+               "v13 strip: the C2 block paints orange");
+        // Step 4 block (G2): x 449..489, y 520..532.
         check (img2.getPixelAt (468, 525) == juce::Colour (0xFFFF7A1A),
-               "v12 strip: the G2 block paints orange");
-        juce::File out ("/home/hatch/workspace/boom808-check/test/proof-808-v12.png");
+               "v13 strip: the G2 block paints orange");
+        // v13: the bottom row paints fully — the block's last row
+        // (y 580) paints orange and the cell shows below it.
+        check (img2.getPixelAt (330, 580) == juce::Colour (0xFFFF7A1A),
+               "v13 strip: the bottom-row block paints to its last row");
+        check (img2.getPixelAt (300, 581) == juce::Colour (0xFF666666),
+               "v13 strip: the cell rim closes the strip's last row");
+        check (img2.getPixelAt (330, 583) == juce::Colour (0xFF1B1B1B),
+               "v13 strip: the panel shows below the strip");
+        juce::File out ("/home/hatch/workspace/boom808-check/test/proof-808-strip-v13.png");
         juce::PNGImageFormat png;
         if (auto stream = out.createOutputStream())
             png.writeImageToStream (img2, *stream);
     }
+
+    // v13 808 feature shots for Bryce: the note menu, the two handles
+    // with a glide, an out-of-key note, and the full roll. Each state
+    // is set up with the processor API and opened through the same
+    // editor code path a real click uses — nothing is hand-drawn.
+    {
+        auto clear808 = [&]
+        {
+            for (int s = 0; s < 16; ++s)
+            {
+                Note808 n;
+                proc.set808Note (s, n);
+            }
+        };
+        auto renderEd = [&]
+        {
+            juce::Image im (juce::Image::RGB, ed->getWidth(), ed->getHeight(), true);
+            juce::Graphics g (im);
+            ed->paintEntireComponent (g, false);
+            return im;
+        };
+        auto savePng = [] (const juce::Image& im, const char* path)
+        {
+            juce::File out (path);
+            juce::PNGImageFormat png;
+            if (auto stream = out.createOutputStream())
+                png.writeImageToStream (im, *stream);
+        };
+        // Hide the Mix FX panel (left open by the earlier test) so it
+        // never covers the 808 area in these shots.
+        for (auto* p : findChildren<MixFxPanel> (ed.get()))
+            p->setVisible (false);
+
+        // 1. The 808 note menu, opened the way a right-click opens it.
+        clear808();
+        {
+            Note808 n;
+            n.on = true; n.midi = 36; n.dive = 5; n.split = 1;
+            proc.set808Note (2, n);
+        }
+        bed->show808NoteMenu (2);
+        {
+            auto menus = findChildren<StepMenuPopup> (ed.get());
+            check (menus.size() == 1 && menus[0]->isVisible(),
+                   "v13 808 shots: the note menu opens");
+            juce::Image im = renderEd();
+            // Menu rect (275,254,220,220); (480,460) is clear of every
+            // control row, so it reads the menu background 0xFF2A2A2A.
+            check (im.getPixelAt (480, 460) == juce::Colour (0xFF2A2A2A),
+                   "v13 808 shots: the note menu paints");
+            // v13: the ADSR letters read A/D/S/R — v12 rendered "...".
+            // A capital letter has strokes at the top and the bottom
+            // of its box; an ellipsis only sits on the baseline.
+            // Letter boxes (editor coords): x 283..299, y 332/360/388/416.
+            auto letterHasStrokes = [&] (int topY)
+            {
+                bool top = false, bottom = false;
+                for (int x = 283; x <= 298; ++x)
+                    for (int y = topY; y <= topY + 16; ++y)
+                    {
+                        auto c = im.getPixelAt (x, y);
+                        if (c.getRed() > 200 && c.getGreen() > 200 && c.getBlue() > 200)
+                        {
+                            if (y <= topY + 8) top = true;
+                            if (y >= topY + 9) bottom = true;
+                        }
+                    }
+                return top && bottom;
+            };
+            check (letterHasStrokes (332), "v13 808 shots: the A label reads");
+            check (letterHasStrokes (360), "v13 808 shots: the D label reads");
+            check (letterHasStrokes (388), "v13 808 shots: the S label reads");
+            check (letterHasStrokes (416), "v13 808 shots: the R label reads");
+            savePng (im, "/home/hatch/workspace/boom808-check/test/proof-808-menu-v13.png");
+            for (auto* m : menus)
+                m->setVisible (false);
+        }
+
+        // 2. Two handles: thin grips that only show on hover or
+        // selection, with a glide slope when the right handle reaches
+        // into the next note. v13 geometry: the C2 block spans
+        // x 281..468, y 569..581 (strip at 280,484).
+        clear808();
+        {
+            Note808 n1;
+            n1.on = true; n1.midi = 36; n1.lengthSteps = 4.5f; n1.dive = 7;
+            proc.set808Note (0, n1);
+            Note808 n2;
+            n2.on = true; n2.midi = 43;
+            proc.set808Note (4, n2);
+        }
+        auto strips = findChildren<Strip808> (ed.get());
+        check (strips.size() == 1, "v13 808 shots: the docked strip is found");
+        if (strips.size() == 1)
+        {
+            strips[0]->clearSelection();
+            // No hover, no selection: the grips stay hidden.
+            {
+                juce::Image im = renderEd();
+                check (im.getPixelAt (282, 575) == juce::Colour (0xFFFF7A1A),
+                       "v13 808 shots: the left grip hides without hover");
+                check (im.getPixelAt (466, 575) == juce::Colour (0xFFFF7A1A),
+                       "v13 808 shots: the right grip hides without hover");
+            }
+            // Hover the note: thin 3 px grips appear at both ends.
+            strips[0]->mouseMove (synthMouse (strips[0], 100, 91));
+            {
+                juce::Image im = renderEd();
+                check (im.getPixelAt (282, 575) == juce::Colour (0xFF8A3D00),
+                       "v13 808 shots: the left handle grip paints thin and dark");
+                check (im.getPixelAt (466, 575) == juce::Colour (0xFF8A3D00),
+                       "v13 808 shots: the right handle grip paints thin and dark");
+                check (im.getPixelAt (350, 575) == juce::Colour (0xFFFF7A1A),
+                       "v13 808 shots: the note block paints orange");
+                check (im.getPixelAt (284, 550) == juce::Colour (0xFFC9A227),
+                       "v13 808 shots: the dive marker paints muted gold");
+                check (im.getPixelAt (458, 550) == juce::Colour (0xFFFF7A1A),
+                       "v13 808 shots: the glide slope paints orange");
+                savePng (im, "/home/hatch/workspace/boom808-check/test/proof-808-handles-v13.png");
+            }
+            // Click the note to select it, move the mouse away: the
+            // grips stay because the note is selected.
+            strips[0]->mouseDown (synthMouse (strips[0], 100, 91));
+            strips[0]->mouseUp (synthMouse (strips[0], 100, 91));
+            strips[0]->mouseMove (synthMouse (strips[0], 10, 10));
+            {
+                juce::Image im = renderEd();
+                check (im.getPixelAt (282, 575) == juce::Colour (0xFF8A3D00),
+                       "v13 808 shots: the grips stay on a selected note");
+            }
+            strips[0]->clearSelection();
+        }
+
+        // 3. Out-of-key note: C# in C minor sits in the gap, purple.
+        clear808();
+        {
+            Note808 n;
+            n.on = true; n.midi = 37; n.offScale = true;
+            proc.set808Note (6, n);
+        }
+        {
+            juce::Image im = renderEd();
+            // Step 6 block: x 533..573, y 562..573 (v13 geometry).
+            check (im.getPixelAt (553, 573) == juce::Colour (0xFFB46AFF),
+                   "v13 808 shots: the out-of-key note paints purple");
+            savePng (im, "/home/hatch/workspace/boom808-check/test/proof-808-outofkey-v13.png");
+        }
+
+        // 4. The full piano roll, opened the way the FULL ROLL button
+        // opens it: overlay with note names on the left.
+        clear808();
+        {
+            Note808 n1;
+            n1.on = true; n1.midi = 36;
+            proc.set808Note (0, n1);
+            Note808 n2;
+            n2.on = true; n2.midi = 43;
+            proc.set808Note (4, n2);
+        }
+        bed->openFullRoll();
+        {
+            juce::Image im = renderEd();
+            // Roll strip block for step 0: x 135..189, y 299..319 —
+            // the block now paints fully (v13 geometry fix, no clip).
+            check (im.getPixelAt (160, 315) == juce::Colour (0xFFFF7A1A),
+                   "v13 808 shots: the full roll paints the note");
+            check (im.getPixelAt (160, 300) == juce::Colour (0xFFFF7A1A),
+                   "v13 808 shots: the full roll paints the note to its top row");
+            savePng (im, "/home/hatch/workspace/boom808-check/test/proof-808-roll-v13.png");
+        }
+        bed->closeFullRoll();
+    }
     return failures;
 }
 
-// ---- v12 808 lane ----
+// ---- v13 808 lane ----
 // Scale snap, the 808 voice at the right pitch, mono cut (a new note
 // retunes the one voice), the dive, the Drag 808 export, and the
 // state round-trip (notes, splits, scale, octave, Dives, order).
@@ -1814,7 +2003,7 @@ int main (int argc, char** argv)
     {
         int rc = testEditor(); // owns its own GUI init; run under xvfb-run
         int rc2 = testEditorV9();
-        int rc3 = testEditorV12();
+        int rc3 = testEditorV13();
         return (rc == 0 && rc2 == 0 && rc3 == 0) ? 0 : 1;
     }
 

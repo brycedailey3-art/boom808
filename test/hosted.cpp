@@ -1,4 +1,4 @@
-// Hosted proof for the built Trapbox v12.vst3.
+// Hosted proof for the built Trapbox v13.vst3.
 // Loads the plugin through VST3PluginFormat (the way Studio One loads
 // it), enables all 9 output buses, and proves the pitch-class slot
 // trigger reaches the processor: MIDI note 21 (A) turns PLAY on (the
@@ -9,7 +9,7 @@
 // is proven in-process by the harness; this proves the built binary.
 // Then it opens the editor and saves a direct snapshot as proof the
 // UI exists at the right size.
-// Usage: trapbox-hosted "<path to Trapbox v12.vst3>" <proof.png>
+// Usage: trapbox-hosted "<path to Trapbox v13.vst3>" <proof.png>
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <juce_gui_basics/juce_gui_basics.h>
@@ -109,8 +109,8 @@ public:
             return;
         }
         std::printf ("FOUND: %s\n", descs[0]->name.toRawUTF8());
-        check (descs[0]->name == "Trapbox v12", "the built plugin is named Trapbox v12");
-        check (descs[0]->version == "12.0.0", "the built plugin is version 12.0.0");
+        check (descs[0]->name == "Trapbox v13", "the built plugin is named Trapbox v13");
+        check (descs[0]->version == "13.0.0", "the built plugin is version 13.0.0");
 
         juce::String error;
         instance = format.createInstanceFromDescription (*descs[0], kSr, kBlock, error);
