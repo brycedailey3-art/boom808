@@ -15,4 +15,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: Trapbox-windows-latest
-          path: build/Trapbox_artefacts/Release/VST3/Trapbox v13.vst3
+          path: build/Trapbox_artefacts/Release/VST3/Trapbox v14.vst3
