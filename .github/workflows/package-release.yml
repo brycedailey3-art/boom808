@@ -1,4 +1,4 @@
-name: Package Trapbox v13 Release
+name: Package Trapbox v14 Release
 on:
   workflow_dispatch:
     inputs:
@@ -22,15 +22,15 @@ jobs:
       - name: Build release zip
         run: |
           ls -R pkg
-          mkdir -p "Trapbox v13.vst3"
-          cp -r pkg/Contents "Trapbox v13.vst3/"
-          zip -r trapbox-v13.zip "Trapbox v13.vst3" "Install Trapbox.bat"
-          ls -l trapbox-v13.zip
-          sha256sum trapbox-v13.zip
-          unzip -l trapbox-v13.zip
-      - name: Create release v13
+          mkdir -p "Trapbox v14.vst3"
+          cp -r pkg/Contents "Trapbox v14.vst3/"
+          zip -r trapbox-v14.zip "Trapbox v14.vst3" "Install Trapbox.bat"
+          ls -l trapbox-v14.zip
+          sha256sum trapbox-v14.zip
+          unzip -l trapbox-v14.zip
+      - name: Create release v14
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release delete v13 --yes --cleanup-tag || true
-          gh release create v13 trapbox-v13.zip --title "Trapbox v13" --notes "Trapbox v13: 808 lane UI rework — the strip shares the sequencer grid and background, small subtle handles on hover/selection, note-menu ADSR labels fixed, bottom-row note paints fully."
+          gh release delete v14 --yes --cleanup-tag || true
+          gh release create v14 trapbox-v14.zip --title "Trapbox v14" --notes "Trapbox v14: 32 steps per slot. Tempo slider removed. Even gridlines in the 808 sequencer. Handle hover cursor on 808 notes. 808 samples load. Note names on 808 rows. Click an 808 note to hear it. Autoplay slots in order. Sticky lane label fixed. Right-click never deletes a note. Note menu opens clear of the step above. Built-in 808 reworked, no pops or clicks. 808 controls line up with the 808 strip. DIVES button removed."
