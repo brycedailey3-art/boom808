@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(Trapbox VERSION 13.0.0)
+project(Trapbox VERSION 14.0.0)
 
 include(FetchContent)
 FetchContent_Declare(JUCE
@@ -13,7 +13,7 @@ juce_add_plugin(Trapbox
     PLUGIN_MANUFACTURER_CODE j500
     PLUGIN_CODE Bm80
     FORMATS VST3
-    PRODUCT_NAME "Trapbox v13"
+    PRODUCT_NAME "Trapbox v14"
     IS_SYNTH TRUE
     NEEDS_MIDI_INPUT TRUE
     NEEDS_MIDI_OUTPUT FALSE)
