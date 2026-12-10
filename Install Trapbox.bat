@@ -1,9 +1,9 @@
 @echo off
-REM Install Trapbox.bat — installs "Trapbox v13.vst3" into the system VST3 folder.
-REM Run from the unzipped trapbox-v13.zip folder. Requests admin if needed.
+REM Install Trapbox.bat — installs "Trapbox v14.vst3" into the system VST3 folder.
+REM Run from the unzipped trapbox-v14.zip folder. Requests admin if needed.
 
 set "DEST=C:\Program Files\Common Files\VST3"
-set "SRC=%~dp0Trapbox v13.vst3"
+set "SRC=%~dp0Trapbox v14.vst3"
 
 REM --- Ask for admin if we do not have it ---
 net session >nul 2>&1
@@ -14,8 +14,8 @@ if %errorlevel% neq 0 (
 )
 
 if not exist "%SRC%" (
-    echo ERROR: "Trapbox v13.vst3" was not found next to this file.
-    echo Unzip trapbox-v13.zip first, then run this file from that folder.
+    echo ERROR: "Trapbox v14.vst3" was not found next to this file.
+    echo Unzip trapbox-v14.zip first, then run this file from that folder.
     pause
     exit /b 1
 )
@@ -31,31 +31,31 @@ if %errorlevel% equ 0 (
 )
 
 REM --- Remove any old version: Trapbox, Boom808, and Boom808 Slots.
-REM Trapbox v13 keeps the Trapbox plugin ID, so only one of these names
+REM Trapbox v14 keeps the Trapbox plugin ID, so only one of these names
 REM must sit in the VST3 folder at once.
 for /d %%D in ("%DEST%\Trapbox v*.vst3") do (
-    echo Removing old %%~nxD ...
+    echo Removing old: "%%~nxD"
     rmdir /s /q "%%D"
 )
-for /d %%D in ("%DEST%\Boom808 v*.vst3") do (
-    echo Removing old %%~nxD ...
+for /d %%D in ("%DEST%\Boom808*.vst3") do (
+    echo Removing old: "%%~nxD"
     rmdir /s /q "%%D"
 )
-for /d %%D in ("%DEST%\Boom808 Slots v*.vst3") do (
-    echo Removing old %%~nxD ...
+for /d %%D in ("%DEST%\Boom808 Slots*.vst3") do (
+    echo Removing old: "%%~nxD"
     rmdir /s /q "%%D"
 )
 
-REM --- Copy the new version ---
-echo Installing "Trapbox v13.vst3" to %DEST% ...
-xcopy /E /I /Y "%SRC%" "%DEST%\Trapbox v13.vst3" >nul
+echo Installing "Trapbox v14.vst3" ...
+xcopy /e /i /y "%SRC%" "%DEST%\Trapbox v14.vst3" >nul
 if %errorlevel% neq 0 (
-    echo ERROR: copy failed. Studio One may still hold the old file.
-    echo Close Studio One and run this file again.
+    echo ERROR: Copy failed. Close your DAW and try again.
     pause
     exit /b 1
 )
-
 echo.
-echo Done. Open Studio One and rescan plugins.
+echo Done. "Trapbox v14.vst3" is installed in:
+echo   %DEST%
+echo.
+echo Restart your DAW and rescan VST3 plugins if needed.
 pause
